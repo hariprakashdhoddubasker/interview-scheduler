@@ -89,7 +89,7 @@ services:
   # Optional: receives traces, logs and metrics over OTLP and shows them at http://localhost:18888.
   # Start with OTEL_EXPORTER_OTLP_ENDPOINT=http://dashboard:18889 in .env and --profile observability.
   dashboard:
-    image: mcr.microsoft.com/dotnet/aspire-dashboard:9.5
+    image: mcr.microsoft.com/dotnet/aspire-dashboard:13.6
     profiles: [observability]
     environment:
       DOTNET_DASHBOARD_UNSECURED_ALLOW_ANONYMOUS: "true"
