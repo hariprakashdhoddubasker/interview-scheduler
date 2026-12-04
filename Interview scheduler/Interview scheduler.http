@@ -1,0 +1,32 @@
+# Development only: the X-Org-Id / X-User-Id headers stand in for the upstream sign-in.
+# The ids are the demo data in Persistence/DemoData.cs.
+@host = http://localhost:5270
+@acmeOrg = a0000000-0000-0000-0000-000000000001
+@acmeRecruiter = a0000000-0000-0000-0000-000000000011
+@acmeInterviewer = a0000000-0000-0000-0000-000000000012
+@acmeCandidate = a0000000-0000-0000-0000-000000000021
+@globexOrg = b0000000-0000-0000-0000-000000000001
+@globexRecruiter = b0000000-0000-0000-0000-000000000011
+
+### Book an interview (Acme)
+POST {{host}}/api/candidates/{{acmeCandidate}}/interviews
+Content-Type: application/json
+X-Org-Id: {{acmeOrg}}
+X-User-Id: {{acmeRecruiter}}
+
+{
+  "interviewerId": "{{acmeInterviewer}}",
+  "scheduledAt": "2027-01-15T09:30:00Z",
+  "candidateEmail": "carl@example.com",
+  "candidatePhone": "+447700900123"
+}
+
+### List the candidate's interviews (Acme)
+GET {{host}}/api/candidates/{{acmeCandidate}}/interviews
+X-Org-Id: {{acmeOrg}}
+X-User-Id: {{acmeRecruiter}}
+
+### Another organisation asking for Acme's candidate: 404
+GET {{host}}/api/candidates/{{acmeCandidate}}/interviews
+X-Org-Id: {{globexOrg}}
+X-User-Id: {{globexRecruiter}}

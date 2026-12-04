@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="Interview scheduler/Interview scheduler.csproj" />
+  <Project Path="InterviewScheduler.Tests/InterviewScheduler.Tests.csproj" />
+</Solution>
