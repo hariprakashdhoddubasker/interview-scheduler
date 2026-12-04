@@ -2,6 +2,8 @@
 
 A multi-tenant ASP.NET Core (.NET 10) service for booking candidate interviews. Each booking notifies the organisation's hiring manager(s) by email and SMS.
 
+How this was built: see [docs/DEVELOPMENT-PROMPTS.md](docs/DEVELOPMENT-PROMPTS.md).
+
 ## Run
 
 ```
