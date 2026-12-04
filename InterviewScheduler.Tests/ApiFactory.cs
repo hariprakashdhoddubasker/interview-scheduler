@@ -65,6 +65,7 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
         builder.UseSetting("Outbox:Enabled", "false");
         builder.UseSetting("Outbox:MaxAttempts", "3");
         builder.UseSetting("Idempotency:CleanupEnabled", "false");
+        builder.UseSetting("RateLimiting:Booking:TokenLimit", "10000"); // RateLimitingTests set their own
 
         builder.ConfigureLogging(logging => logging.AddProvider(Logs));
 
@@ -94,10 +95,11 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
     }
 
     /// <summary>Creates a fresh organisation, so each test has data no other test touches.</summary>
-    public async Task<TestOrg> CreateOrgAsync(int hiringManagers = 1)
+    public async Task<TestOrg> CreateOrgAsync(int hiringManagers = 1, int phonelessHiringManagers = 0)
     {
-        var org = new TestOrg(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(),
-            Enumerable.Range(0, hiringManagers).Select(_ => Guid.NewGuid()).ToArray());
+        var org = new TestOrg(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(),
+            Enumerable.Range(0, hiringManagers).Select(_ => Guid.NewGuid()).ToArray(),
+            Enumerable.Range(0, phonelessHiringManagers).Select(_ => Guid.NewGuid()).ToArray());
 
         await using var scope = Services.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<SchedulerDbContext>();
@@ -114,12 +116,22 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
                     $"hana{i}@example.com", $"+4477009000{i:D2}"));
             }
 
+            foreach (var phonelessId in org.PhonelessHiringManagerIds)
+            {
+                db.Users.Add(new User(phonelessId, org.OrgId, "Pat Phoneless", UserRole.HiringManager, "pat@example.com", null));
+            }
+
             db.Candidates.Add(new Candidate(org.CandidateId, org.OrgId, "Carl Candidate", null, null));
+            db.Candidates.Add(new Candidate(org.SecondCandidateId, org.OrgId, "Cora Candidate", null, null));
             await db.SaveChangesAsync();
         }
 
         return org;
     }
+
+    /// <summary>Changes a user's role directly in the database, as an administrator would.</summary>
+    public Task SetRoleAsync(Guid orgId, Guid userId, UserRole role) =>
+        InOrgAsync(orgId, db => db.Users.Where(u => u.Id == userId).ExecuteUpdateAsync(s => s.SetProperty(u => u.Role, role)));
 
     /// <summary>Runs <paramref name="action"/> with a DbContext acting as <paramref name="orgId"/>.</summary>
     public async Task<T> InOrgAsync<T>(Guid orgId, Func<SchedulerDbContext, Task<T>> action)
@@ -168,4 +180,11 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
     }
 }
 
-public sealed record TestOrg(Guid OrgId, Guid RecruiterId, Guid InterviewerId, Guid CandidateId, Guid[] HiringManagerIds);
+public sealed record TestOrg(
+    Guid OrgId,
+    Guid RecruiterId,
+    Guid InterviewerId,
+    Guid CandidateId,
+    Guid SecondCandidateId,
+    Guid[] HiringManagerIds,
+    Guid[] PhonelessHiringManagerIds);

@@ -6,6 +6,7 @@ using InterviewScheduler.Notifications;
 using InterviewScheduler.Observability;
 using InterviewScheduler.Outbox;
 using InterviewScheduler.Persistence;
+using InterviewScheduler.RateLimiting;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -16,6 +17,8 @@ builder.Services.AddNotifications(builder.Configuration);
 builder.Services.AddOutbox(builder.Configuration);
 builder.Services.AddIdempotency(builder.Configuration);
 builder.Services.AddScoped<InterviewService>();
+builder.Services.AddSingleton<BookingMetrics>();
+builder.Services.AddSchedulerRateLimiting(builder.Configuration);
 
 builder.Services.AddControllers();
 builder.Services.AddProblemDetails();
@@ -37,6 +40,10 @@ if (app.Environment.IsDevelopment())
 
 app.UseHttpsRedirection();
 app.UseAuthentication();
+
+// After authentication, so requests are counted against the organisation on the token; before authorisation, so a
+// flood is turned away before the booking policy's database lookup.
+app.UseRateLimiter();
 app.UseAuthorization();
 
 app.MapControllers();

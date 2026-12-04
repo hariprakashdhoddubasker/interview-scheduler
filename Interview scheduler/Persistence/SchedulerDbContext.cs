@@ -82,6 +82,7 @@ public sealed class SchedulerDbContext(
             candidate.Property(c => c.Name).HasMaxLength(200).IsRequired();
             candidate.Property(c => c.Email).HasMaxLength(320);
             candidate.Property(c => c.Phone).HasMaxLength(32);
+            candidate.Property(c => c.ScheduleVersion).IsConcurrencyToken();
         });
 
         modelBuilder.Entity<Interview>(interview =>

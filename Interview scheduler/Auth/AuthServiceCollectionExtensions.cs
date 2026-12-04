@@ -33,11 +33,19 @@ public static class AuthServiceCollectionExtensions
                 .AddJwtBearer(options => configuration.GetSection("Authentication:JwtBearer").Bind(options));
         }
 
+        // Every endpoint needs a signed-in user with an organisation. An endpoint naming its own policy replaces the
+        // fallback, so the booking policy repeats that requirement before adding its own.
+        var tenantUser = new AuthorizationPolicyBuilder()
+            .RequireAuthenticatedUser()
+            .RequireAssertion(context => context.User.ToTenantContext() is not null)
+            .Build();
+
         services.AddAuthorizationBuilder()
-            .SetFallbackPolicy(new AuthorizationPolicyBuilder()
-                .RequireAuthenticatedUser()
-                .RequireAssertion(context => context.User.ToTenantContext() is not null)
-                .Build());
+            .SetFallbackPolicy(tenantUser)
+            .AddPolicy(AuthorizationPolicies.BookInterviews, policy => policy
+                .Combine(tenantUser)
+                .AddRequirements(new CanBookInterviewsRequirement()));
+        services.AddScoped<IAuthorizationHandler, CanBookInterviewsHandler>();
 
         services.AddHttpContextAccessor();
         services.AddScoped<ITenantContextAccessor, TenantContextAccessor>();

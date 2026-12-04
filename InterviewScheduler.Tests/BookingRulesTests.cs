@@ -104,8 +104,8 @@ public sealed class BookingRulesTests(ApiFactory factory) : IClassFixture<ApiFac
         var client = factory.CreateClientFor(org.OrgId, org.RecruiterId);
         await ReadAsync(await client.BookAsync(org.CandidateId, Request(org.InterviewerId, Tomorrow10Am)));
 
-        // The recruiter interviews too.
-        var response = await client.BookAsync(org.CandidateId, Request(org.RecruiterId, Tomorrow10Am));
+        // The hiring manager interviews another candidate at the same time.
+        var response = await client.BookAsync(org.SecondCandidateId, Request(org.HiringManagerIds[0], Tomorrow10Am));
 
         Assert.Equal(HttpStatusCode.Created, response.StatusCode);
     }
@@ -120,6 +120,60 @@ public sealed class BookingRulesTests(ApiFactory factory) : IClassFixture<ApiFac
 
         var response = await factory.CreateClientFor(globex.OrgId, globex.RecruiterId)
             .BookAsync(globex.CandidateId, Request(globex.InterviewerId, Tomorrow10Am));
+
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+    }
+
+    // ---- Candidate overlap ----
+
+    [Fact]
+    public async Task Candidate_cannot_be_in_two_overlapping_interviews_even_with_different_interviewers()
+    {
+        var org = await factory.CreateOrgAsync();
+        var client = factory.CreateClientFor(org.OrgId, org.RecruiterId);
+        await ReadAsync(await client.BookAsync(org.CandidateId, Request(org.InterviewerId, Tomorrow10Am, 60)));
+
+        var response = await client.BookAsync(org.CandidateId, Request(org.HiringManagerIds[0], Tomorrow10Am.AddMinutes(30), 60));
+
+        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+        var problem = await response.Content.ReadFromJsonAsync<ProblemDetails>();
+        Assert.Contains("candidate", problem!.Title);
+    }
+
+    [Fact]
+    public async Task Candidate_can_have_back_to_back_interviews()
+    {
+        var org = await factory.CreateOrgAsync();
+        var client = factory.CreateClientFor(org.OrgId, org.RecruiterId);
+        await ReadAsync(await client.BookAsync(org.CandidateId, Request(org.InterviewerId, Tomorrow10Am, 60)));
+
+        var response = await client.BookAsync(org.CandidateId, Request(org.HiringManagerIds[0], Tomorrow10Am.AddHours(1), 60));
+
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task When_both_are_busy_the_interviewer_clash_is_reported()
+    {
+        var org = await factory.CreateOrgAsync();
+        var client = factory.CreateClientFor(org.OrgId, org.RecruiterId);
+        await ReadAsync(await client.BookAsync(org.CandidateId, Request(org.InterviewerId, Tomorrow10Am)));
+
+        var response = await client.BookAsync(org.CandidateId, Request(org.InterviewerId, Tomorrow10Am.AddMinutes(15)));
+
+        var problem = await response.Content.ReadFromJsonAsync<ProblemDetails>();
+        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+        Assert.Contains("interviewer", problem!.Title);
+    }
+
+    [Fact]
+    public async Task Another_candidate_is_free_to_be_booked_at_the_same_time()
+    {
+        var org = await factory.CreateOrgAsync();
+        var client = factory.CreateClientFor(org.OrgId, org.RecruiterId);
+        await ReadAsync(await client.BookAsync(org.CandidateId, Request(org.InterviewerId, Tomorrow10Am)));
+
+        var response = await client.BookAsync(org.SecondCandidateId, Request(org.HiringManagerIds[0], Tomorrow10Am));
 
         Assert.Equal(HttpStatusCode.Created, response.StatusCode);
     }

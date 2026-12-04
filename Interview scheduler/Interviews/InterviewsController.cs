@@ -1,5 +1,9 @@
 using System.Diagnostics;
+using InterviewScheduler.Auth;
+using InterviewScheduler.RateLimiting;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 
 namespace InterviewScheduler.Interviews;
 
@@ -31,6 +35,8 @@ public sealed class InterviewsController(InterviewService interviews) : Controll
     /// the first response back (with "Idempotent-Replayed: true") instead of a second booking.
     /// </summary>
     [HttpPost]
+    [Authorize(Policy = AuthorizationPolicies.BookInterviews)]
+    [EnableRateLimiting(RateLimitPolicies.BookingPerOrganisation)]
     [Consumes("application/json")]
     [ProducesResponseType<InterviewResponse>(StatusCodes.Status201Created)]
     [ProducesResponseType<ValidationProblemDetails>(StatusCodes.Status400BadRequest)]
@@ -38,6 +44,7 @@ public sealed class InterviewsController(InterviewService interviews) : Controll
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status404NotFound)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status409Conflict)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status422UnprocessableEntity)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status429TooManyRequests)]
     public async Task<ActionResult<InterviewResponse>> Book(
         Guid candidateId,
         BookInterviewRequest request,
@@ -67,15 +74,18 @@ public sealed class InterviewsController(InterviewService interviews) : Controll
             BookingResult.InterviewerUnavailable => Problem(
                 statusCode: StatusCodes.Status409Conflict,
                 title: "The interviewer already has an interview that overlaps that time."),
+            BookingResult.CandidateUnavailable => Problem(
+                statusCode: StatusCodes.Status409Conflict,
+                title: "The candidate already has an interview that overlaps that time."),
             BookingResult.ScheduleContended => Problem(
                 statusCode: StatusCodes.Status409Conflict,
-                title: "The interviewer's schedule changed while booking. Retry the request."),
+                title: "The schedule changed while booking. Retry the request."),
             BookingResult.IdempotencyKeyReused => Problem(
                 statusCode: StatusCodes.Status422UnprocessableEntity,
                 title: "This Idempotency-Key was already used for a different request."),
-            BookingResult.UnknownUser => Problem(
+            BookingResult.NotPermitted => Problem(
                 statusCode: StatusCodes.Status403Forbidden,
-                title: "Your account is not a user of this organisation."),
+                title: "Only recruiters and hiring managers of this organisation can book interviews."),
             _ => throw new UnreachableException($"Unhandled booking result {result.GetType().Name}."),
         };
         return response;

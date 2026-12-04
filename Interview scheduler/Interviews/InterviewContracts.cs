@@ -29,6 +29,14 @@ public sealed record BookInterviewRequest
     [Required]
     [RegularExpression(@"^\+[1-9]\d{6,14}$", ErrorMessage = "Use E.164 format, for example +447700900123.")]
     public string? CandidatePhone { get; init; }
+
+    /// <summary>
+    /// Contact details redacted. ASP.NET Core logs action arguments with ToString() at Trace level, and a record's
+    /// generated ToString() prints every property.
+    /// </summary>
+    public override string ToString() =>
+        $"{nameof(BookInterviewRequest)} {{ InterviewerId = {InterviewerId}, ScheduledAt = {ScheduledAt:O}, "
+        + $"DurationMinutes = {DurationMinutes}, CandidateEmail = {Redaction.Redacted}, CandidatePhone = {Redaction.Redacted} }}";
 }
 
 public sealed record InterviewResponse(
@@ -41,7 +49,20 @@ public sealed record InterviewResponse(
     string CandidateEmail,
     string CandidatePhone,
     Guid CreatedByUserId,
-    DateTime CreatedAtUtc);
+    DateTime CreatedAtUtc)
+{
+    /// <summary>Contact details redacted, so this is safe to log; see <see cref="BookInterviewRequest.ToString"/>.</summary>
+    public override string ToString() =>
+        $"{nameof(InterviewResponse)} {{ Id = {Id}, CandidateId = {CandidateId}, ScheduledAtUtc = {ScheduledAtUtc:O}, "
+        + $"DurationMinutes = {DurationMinutes}, InterviewerId = {Interviewer.Id}, "
+        + $"CandidateEmail = {Redaction.Redacted}, CandidatePhone = {Redaction.Redacted} }}";
+}
+
+/// <summary>What contact details are replaced with wherever an object carrying them is turned into text.</summary>
+public static class Redaction
+{
+    public const string Redacted = "[redacted]";
+}
 
 public sealed record InterviewerResponse(Guid Id, string Name);
 
@@ -62,12 +83,18 @@ public abstract record BookingResult
     /// <summary>The interviewer has another interview overlapping the requested time.</summary>
     public sealed record InterviewerUnavailable : BookingResult;
 
-    /// <summary>The interviewer's schedule kept changing under concurrent bookings; the client should retry.</summary>
+    /// <summary>The candidate has another interview overlapping the requested time.</summary>
+    public sealed record CandidateUnavailable : BookingResult;
+
+    /// <summary>The schedules kept changing under concurrent bookings; the client should retry.</summary>
     public sealed record ScheduleContended : BookingResult;
 
     /// <summary>The Idempotency-Key was already used in this organisation for a different request.</summary>
     public sealed record IdempotencyKeyReused : BookingResult;
 
-    /// <summary>The signed-in user is not a user of the organisation on their token.</summary>
-    public sealed record UnknownUser : BookingResult;
+    /// <summary>
+    /// The signed-in user may not book: not a user of the organisation on their token, or not a recruiter or
+    /// hiring manager.
+    /// </summary>
+    public sealed record NotPermitted : BookingResult;
 }

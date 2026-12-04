@@ -18,6 +18,8 @@ public static class TelemetryExtensions
             .ConfigureResource(resource => resource.AddService("interview-scheduler"))
             .WithMetrics(metrics => metrics
                 .AddMeter(OutboxMetrics.MeterName)
+                .AddMeter(InterviewScheduler.Interviews.BookingMetrics.MeterName)
+                .AddMeter("Microsoft.AspNetCore.RateLimiting")
                 .AddMeter("System.Runtime")
                 .AddAspNetCoreInstrumentation()
                 .AddHttpClientInstrumentation());

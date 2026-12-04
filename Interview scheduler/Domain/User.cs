@@ -7,6 +7,16 @@ public enum UserRole
     HiringManager = 3,
 }
 
+/// <summary>What each role may do. The one place these rules live.</summary>
+public static class UserRoleRules
+{
+    /// <summary>Recruiters and hiring managers book interviews.</summary>
+    public static bool CanBookInterviews(this UserRole role) => role is UserRole.Recruiter or UserRole.HiringManager;
+
+    /// <summary>Interviewers and hiring managers conduct them.</summary>
+    public static bool CanInterview(this UserRole role) => role is UserRole.Interviewer or UserRole.HiringManager;
+}
+
 /// <summary>
 /// A signed-in member of an organisation. Name, Email and Phone are not in the minimal data model,
 /// but the hiring manager has to be reachable by email and SMS, and the interviewer has to be shown by name.

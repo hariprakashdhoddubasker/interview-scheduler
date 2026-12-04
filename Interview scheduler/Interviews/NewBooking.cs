@@ -15,6 +15,12 @@ internal sealed record NewBooking(
 {
     public DateTime EndsAtUtc => ScheduledAtUtc.AddMinutes(DurationMinutes);
 
+    /// <summary>Contact details redacted, so this is safe to log.</summary>
+    public override string ToString() =>
+        $"{nameof(NewBooking)} {{ CandidateId = {CandidateId}, InterviewerId = {InterviewerId}, "
+        + $"ScheduledAtUtc = {ScheduledAtUtc:O}, DurationMinutes = {DurationMinutes}, "
+        + $"CandidateEmail = {Redaction.Redacted}, CandidatePhone = {Redaction.Redacted} }}";
+
     /// <summary>
     /// Fingerprint used to tell a genuine retry from the same Idempotency-Key reused for a different request.
     /// Computed from normalised values, so "+01:00" and the equivalent "Z" time, or an omitted and an explicit

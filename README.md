@@ -23,7 +23,7 @@ Development uses SQLite (`interview-scheduler.dev.db`) and seeds two demo organi
 | Method | Route | Result |
 |---|---|---|
 | GET | `/api/candidates/{candidateId}/interviews` | 200 with the interviews in time order, each with its interviewer. 404 if the candidate is not in your organisation. |
-| POST | `/api/candidates/{candidateId}/interviews` | 201 when booked. 400 for invalid input or a past time. 404 for an unknown candidate. 409 if the interviewer already has an overlapping interview. 422 if the `Idempotency-Key` was used for a different request. 403 if your user is not in your organisation. |
+| POST | `/api/candidates/{candidateId}/interviews` | Recruiters and hiring managers only. 201 when booked. 400 for invalid input, a past time, or an interviewer whose role is not Interviewer or HiringManager. 403 if you may not book. 404 for an unknown candidate. 409 if the interviewer or the candidate already has an overlapping interview. 422 if the `Idempotency-Key` was used for a different request. 429 over the organisation's rate limit, with `Retry-After`. |
 
 POST body:
 
@@ -57,22 +57,47 @@ POST body:
 
 Another organisation's candidate returns 404, not 403, so its existence is not revealed.
 
-**No double booking, even under concurrent requests.** Checking for an overlap and then inserting is not enough on its own. Two requests can both check, both find the slot free, and both insert. Every booking does three things:
-1. Reads the interviewer's `ScheduleVersion`.
-2. Checks for overlaps.
-3. Saves the interview with the version incremented, in the same transaction as the outbox messages and the idempotency record.
+**Who may book.**
+- Recruiters and hiring managers may book. Interviewers and hiring managers may be booked as interviewer. The rules live in `UserRoleRules`.
+- An authorisation policy on the POST checks the role before the request body is read. The service checks it again on the same read it books with.
+- Every role can list interviews.
 
-`ScheduleVersion` is an EF Core concurrency token, so the save runs `UPDATE Users SET ScheduleVersion = v+1 WHERE Id = @interviewer AND ScheduleVersion = v`. If another booking for that interviewer committed after step 1, the version no longer matches and the update changes no rows. EF then throws, and the whole transaction rolls back, so nothing of the losing booking is saved. The loser starts again from fresh reads: it either finds a slot that still fits or returns 409.
+The role is read from the **Users table, not the token**:
+- The token is trusted for who the caller is (`sub`) and which organisation they act in (`org_id`). What they may do here is this service's own data.
+- A role change takes effect on the next request, not when the token expires. A demoted recruiter can't keep booking for the token's lifetime.
+- The identity provider doesn't need to know this service's roles.
+- The interviewer's role has to come from the table anyway, because they are not the caller. One source for both rules.
+- The cost is one indexed lookup per booking.
+
+**Rate limiting.**
+- Booking requests are limited per organisation with a token bucket: bursts of 20, and 60 a minute sustained (`RateLimiting:Booking`). Over the limit, the response is a 429 with `Retry-After`, and a warning is logged.
+- The limit is keyed on the token's organisation, so one organisation cannot use up another's allowance.
+- It runs after authentication and before authorisation, so a flood is turned away before the booking policy's database lookup.
+- The limit is kept in memory **per instance**: with N instances an organisation gets N times the limit. A shared limit (for example in Redis) is the next step if that matters.
+
+**Candidate contact details never go to the logs.**
+- Logs carry ids only.
+- `BookInterviewRequest`, `InterviewResponse` and `NewBooking` redact the email and phone in `ToString()`, because ASP.NET Core logs action arguments that way at Trace level.
+- Booking retries log the exception type, not its message: database errors can echo the values being written.
+- EF Core's sensitive-data logging is never turned on.
+- `PiiLoggingTests` runs every booking path with all logging at Trace and fails if the email or phone appears anywhere. Keep it passing when adding logs.
+
+**No double booking, even under concurrent requests.** Neither the interviewer nor the candidate can be in two overlapping interviews. Checking for an overlap and then inserting is not enough on its own. Two requests can both check, both find the slot free, and both insert. Every booking does three things:
+1. Reads the interviewer's and the candidate's `ScheduleVersion`.
+2. Checks for overlaps for both, in one query.
+3. Saves the interview with both versions incremented, in the same transaction as the outbox messages and the idempotency record.
+
+Each `ScheduleVersion` is an EF Core concurrency token, so the save runs `UPDATE … SET ScheduleVersion = v+1 WHERE Id = @id AND ScheduleVersion = v` for the user and for the candidate. If another booking for either of them committed after step 1, a version no longer matches and that update changes no rows. EF then throws, and the whole transaction rolls back, so nothing of the losing booking is saved. The loser starts again from fresh reads: it either finds a slot that still fits or returns 409.
 
 This works on SQL Server at the default isolation level. A concurrent UPDATE of the same row waits for the first transaction to commit, then sees the new version. It also works on SQLite, which runs one writer at a time. Bookings for different interviewers never contend.
 
-The tests force the worst case. An EF interceptor holds both requests until both have checked for overlaps, so neither has saved when the other checks. They run on SQLite and on SQL Server. With the version increment removed, those tests fail with both bookings saved.
+The tests force the worst case. An EF interceptor holds both requests until both have checked for overlaps, so neither has saved when the other checks. They run on SQLite and on SQL Server, for the same interviewer and for the same candidate with different interviewers. With either version increment removed, its test fails with both bookings saved.
 
 A unique index on (OrgId, InterviewerId, ScheduledAtUtc) is a last line of defence against identical start times.
 
 Two requests with the same `Idempotency-Key` are stopped the same way. The key is the primary key of the record saved with the booking, so the second commit fails, retries, and replays the first response.
 
-**Transactional outbox for notifications.** The interview, the candidate's contact details and one email and one SMS message per hiring manager are saved in a single transaction. A background `OutboxProcessor` delivers them to `https://notify.internal/email` and `/sms`:
+**Transactional outbox for notifications.** The interview, the candidate's contact details and one email and one SMS message per hiring manager are saved in a single transaction. A hiring manager with no phone gets the email only; the skipped SMS is logged as a warning (event 2005) and counted in `booking.notification.skipped`. A background `OutboxProcessor` delivers them to `https://notify.internal/email` and `/sms`:
 - An outage at the notify service never fails a booking.
 - A booking is never saved without its notifications.
 - Retries use exponential backoff with jitter; a message is dead-lettered after `Outbox:MaxAttempts` failures (`AttemptCount`, `LastError`).
@@ -97,6 +122,7 @@ Two requests with the same `Idempotency-Key` are stopped the same way. The key i
 | `outbox.pending.messages` | gauge | sustained growth |
 | `outbox.message.delivery_lag` (s) | histogram, booking → delivered | p95 |
 | `outbox.lease.expired` | counter | any increase |
+| `booking.notification.skipped` (meter `InterviewScheduler.Bookings`) | counter, tags `notification.channel`, `notification.skip_reason` (`no_phone`, `no_hiring_manager`) | any increase: a hiring manager's contact details need fixing |
 
 The gauges are sampled every `Outbox:MetricsInterval`. They stop reporting if the sampler stops: alert on missing data too.
 
@@ -107,7 +133,7 @@ The gauges are sampled every `Outbox:MetricsInterval`. They stop reporting if th
 - `Interview.InterviewId` is read as **`InterviewerId`**, the user running the interview. `CreatedAtUtc` was added.
 - `User` gained **`Name`, `Email` and `Phone`**. The hiring manager has to be emailed and texted, and the interviewer has to be shown by name.
 - `Interview` gained `DurationMinutes`, `EndsAtUtc` (stored so the overlap check runs in SQL), and `CandidateEmail` / `CandidatePhone` (the contact details used for that booking).
-- `User` gained `ScheduleVersion`, the concurrency token that serialises bookings for one interviewer.
+- `User` and `Candidate` gained `ScheduleVersion`, the concurrency tokens that serialise bookings for one interviewer and for one candidate. Migration `CandidateScheduleVersion` adds the candidate's.
 - New `IdempotencyRecords` table: (OrgId, Key) primary key, request hash and stored response. Its key column uses a binary collation on SQL Server, so keys are case-sensitive.
 - The migration `BookingIdempotencyDurationAndContactHistory` backfills existing interviews:
   - duration: 60 minutes
@@ -117,9 +143,9 @@ The gauges are sampled every `Outbox:MetricsInterval`. They stop reporting if th
 
 ## Not done yet
 
-- Overlaps are checked for the interviewer only. A candidate can still be booked into two interviews at once.
 - Interviews booked before this change may already overlap each other: the rule applies from now on.
-- No role-based permissions: any user in the organisation can book.
+- The rate limit is per instance, not shared across instances.
+- Listing interviews is open to every role in the organisation.
 - There are no endpoints to cancel or reschedule an interview.
 - `Idempotency-Key` is optional. If every client should send one, it can be made required.
 - Dead-lettered messages can now be alerted on but not replayed: there is no tool to re-queue them after a fix.

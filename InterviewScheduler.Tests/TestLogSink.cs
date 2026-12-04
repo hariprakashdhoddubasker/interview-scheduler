@@ -3,7 +3,11 @@ using Microsoft.Extensions.Logging;
 
 namespace InterviewScheduler.Tests;
 
-public sealed record LogEntry(string Category, LogLevel Level, int EventId, string Message);
+public sealed record LogEntry(string Category, LogLevel Level, int EventId, string Message, string? Exception)
+{
+    /// <summary>Everything a log sink would write: the message and the full exception, inner exceptions included.</summary>
+    public string FullText => Exception is null ? Message : Message + Environment.NewLine + Exception;
+}
 
 /// <summary>Captures every log written by the app under test.</summary>
 public sealed class TestLogSink : ILoggerProvider
@@ -29,6 +33,6 @@ public sealed class TestLogSink : ILoggerProvider
 
         public void Log<TState>(
             LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
-            entries.Enqueue(new LogEntry(category, logLevel, eventId.Id, formatter(state, exception)));
+            entries.Enqueue(new LogEntry(category, logLevel, eventId.Id, formatter(state, exception), exception?.ToString()));
     }
 }

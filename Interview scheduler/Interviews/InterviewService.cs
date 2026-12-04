@@ -1,4 +1,4 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 using InterviewScheduler.Domain;
 using InterviewScheduler.Persistence;
 using InterviewScheduler.Tenancy;
@@ -14,12 +14,13 @@ public sealed partial class InterviewService(
     SchedulerDbContext db,
     ITenantContextAccessor tenantAccessor,
     TimeProvider clock,
+    BookingMetrics metrics,
     ILogger<InterviewService> logger)
 {
     /// <summary>Tags the overlap query in SQL logs and traces.</summary>
     public const string OverlapCheckTag = "interview-overlap-check";
 
-    /// <summary>How many times a booking is retried when a concurrent booking for the same interviewer wins.</summary>
+    /// <summary>How many times a booking is retried when a concurrent booking for the same interviewer or candidate wins.</summary>
     internal const int MaxBookingAttempts = 5;
 
     private static readonly JsonSerializerOptions ResponseJsonOptions = new(JsonSerializerDefaults.Web);
@@ -58,9 +59,10 @@ public sealed partial class InterviewService(
     /// <remarks>
     /// Concurrency. Two kinds of request can race:
     /// <list type="bullet">
-    /// <item>Two bookings for the same interviewer. Each reads the interviewer's <see cref="User.ScheduleVersion"/>,
-    /// checks for overlaps, then saves the booking together with an incremented version. The version is a
-    /// concurrency token, so the UPDATE only matches if no other booking for that interviewer committed in between.
+    /// <item>Two bookings for the same interviewer or the same candidate. Each reads the interviewer's
+    /// <see cref="User.ScheduleVersion"/> and the candidate's <see cref="Candidate.ScheduleVersion"/>, checks for
+    /// overlaps, then saves the booking together with both versions incremented. The versions are concurrency tokens,
+    /// so the UPDATEs only match if no other booking for that interviewer or candidate committed in between.
     /// The loser gets a <see cref="DbUpdateConcurrencyException"/>, its transaction rolls back, and it starts again
     /// from fresh reads: it then sees the winner's interview and either fits around it or gets a 409.</item>
     /// <item>Two requests with the same Idempotency-Key. The key is the primary key of the idempotency record that is
@@ -111,15 +113,16 @@ public sealed partial class InterviewService(
             catch (DbUpdateConcurrencyException) when (attempt >= MaxBookingAttempts)
             {
                 db.ChangeTracker.Clear();
-                LogScheduleContended(logger, booking.InterviewerId, attempt);
+                LogScheduleContended(logger, booking.InterviewerId, booking.CandidateId, attempt);
                 return new BookingResult.ScheduleContended();
             }
             catch (DbUpdateException ex) when (attempt < MaxBookingAttempts)
             {
-                // Another booking for the same interviewer, or with the same Idempotency-Key, committed first.
-                // Nothing of this attempt was saved. Start again from fresh reads.
+                // Another booking for the same interviewer or candidate, or with the same Idempotency-Key, committed
+                // first. Nothing of this attempt was saved. Start again from fresh reads.
+                // Only the exception type is logged: database messages can echo the values that were being written.
                 db.ChangeTracker.Clear();
-                LogBookingRetried(logger, ex, booking.InterviewerId, attempt);
+                LogBookingRetried(logger, ex.GetType().Name, booking.InterviewerId, booking.CandidateId, attempt);
             }
         }
     }
@@ -127,7 +130,15 @@ public sealed partial class InterviewService(
     private async Task<BookingResult> BookOnceAsync(
         TenantContext tenant, NewBooking booking, string? idempotencyKey, string? requestHash, CancellationToken cancellationToken)
     {
-        // Before any other check: a retry must get the first response even if, say, the time has since passed.
+        // The BookInterviews authorisation policy has already checked this; checked again here against the same read
+        // that the booking uses, so a role removed in between is still honoured, and so the rule holds for any caller.
+        var bookedBy = await db.Users.AsNoTracking().SingleOrDefaultAsync(u => u.Id == tenant.UserId, cancellationToken);
+        if (bookedBy is null || !bookedBy.Role.CanBookInterviews())
+        {
+            return new BookingResult.NotPermitted();
+        }
+
+        // Before the remaining checks: a retry must get the first response even if, say, the time has since passed.
         if (idempotencyKey is not null && await ReplayAsync(idempotencyKey, requestHash!, cancellationToken) is { } replay)
         {
             return replay;
@@ -139,32 +150,36 @@ public sealed partial class InterviewService(
             return new BookingResult.Invalid(nameof(BookInterviewRequest.ScheduledAt), "The interview must be in the future.");
         }
 
-        var bookedBy = await db.Users.AsNoTracking().SingleOrDefaultAsync(u => u.Id == tenant.UserId, cancellationToken);
-        if (bookedBy is null)
-        {
-            return new BookingResult.UnknownUser();
-        }
-
+        // Candidate and interviewer are tracked, and read BEFORE the overlap check: the ScheduleVersions read here are
+        // what SaveChanges verifies, so any booking that commits for either of them after this point makes our save fail.
         var candidate = await db.Candidates.SingleOrDefaultAsync(c => c.Id == booking.CandidateId, cancellationToken);
         if (candidate is null)
         {
             return new BookingResult.CandidateNotFound();
         }
 
-        // Tracked, and read BEFORE the overlap check: the ScheduleVersion read here is what SaveChanges verifies,
-        // so any booking that commits for this interviewer after this point makes our save fail.
         var interviewer = await db.Users.SingleOrDefaultAsync(u => u.Id == booking.InterviewerId, cancellationToken);
         if (interviewer is null)
         {
             return new BookingResult.Invalid(nameof(BookInterviewRequest.InterviewerId), "No such user in your organisation.");
         }
 
-        if (await HasOverlapAsync(booking, cancellationToken))
+        if (!interviewer.Role.CanInterview())
         {
-            return new BookingResult.InterviewerUnavailable();
+            return new BookingResult.Invalid(
+                nameof(BookInterviewRequest.InterviewerId), "This user cannot interview: their role must be Interviewer or HiringManager.");
+        }
+
+        switch (await FindOverlapAsync(booking, cancellationToken))
+        {
+            case Overlap.Interviewer:
+                return new BookingResult.InterviewerUnavailable();
+            case Overlap.Candidate:
+                return new BookingResult.CandidateUnavailable();
         }
 
         candidate.UpdateContactDetails(booking.CandidateEmail, booking.CandidatePhone);
+        candidate.ReserveSchedule();
         interviewer.ReserveSchedule();
 
         var interview = new Interview(
@@ -175,11 +190,6 @@ public sealed partial class InterviewService(
         var hiringManagers = await db.Users.AsNoTracking()
             .Where(u => u.Role == UserRole.HiringManager)
             .ToListAsync(cancellationToken);
-
-        if (hiringManagers.Count == 0)
-        {
-            LogNoHiringManager(logger, tenant.OrgId, interview.Id);
-        }
 
         foreach (var hiringManager in hiringManagers)
         {
@@ -208,7 +218,21 @@ public sealed partial class InterviewService(
 
         await db.SaveChangesAsync(cancellationToken);
 
+        // Reported only once the booking is committed, so a retried attempt is not counted twice.
+        // Ids only: never the hiring manager's or the candidate's contact details.
         LogBooked(logger, interview.Id, candidate.Id, tenant.OrgId, bookedBy.Id);
+        if (hiringManagers.Count == 0)
+        {
+            metrics.RecordNotificationSkipped(BookingMetrics.Channels.All, BookingMetrics.SkipReasons.NoHiringManager);
+            LogNoHiringManager(logger, tenant.OrgId, interview.Id);
+        }
+
+        foreach (var hiringManager in hiringManagers.Where(m => string.IsNullOrWhiteSpace(m.Phone)))
+        {
+            metrics.RecordNotificationSkipped(BookingMetrics.Channels.Sms, BookingMetrics.SkipReasons.NoPhone);
+            LogSmsSkippedNoPhone(logger, hiringManager.Id, tenant.OrgId, interview.Id);
+        }
+
         return new BookingResult.Booked(response, Replayed: false);
     }
 
@@ -234,23 +258,38 @@ public sealed partial class InterviewService(
     }
 
     /// <summary>
-    /// Whether any of the interviewer's interviews overlaps [start, end). Back-to-back interviews do not overlap.
+    /// Whether the interviewer or the candidate already has an interview overlapping [start, end), in one query.
+    /// A clash for the interviewer is reported ahead of one for the candidate. Back-to-back interviews do not overlap.
     /// The lower bound on ScheduledAtUtc only narrows the index range: no interview is longer than
     /// <see cref="Interview.MaxDuration"/>, so one starting earlier cannot reach this booking.
     /// </summary>
-    private Task<bool> HasOverlapAsync(NewBooking booking, CancellationToken cancellationToken)
+    private async Task<Overlap> FindOverlapAsync(NewBooking booking, CancellationToken cancellationToken)
     {
         var start = booking.ScheduledAtUtc;
         var end = booking.EndsAtUtc;
         var earliestOverlappingStart = start - Interview.MaxDuration;
 
-        return db.Interviews
+        // At most two rows: true if an overlapping interview is the interviewer's, false if it is only the candidate's.
+        var clashes = await db.Interviews
             .TagWith(OverlapCheckTag)
-            .AnyAsync(i => i.InterviewerId == booking.InterviewerId
-                    && i.ScheduledAtUtc > earliestOverlappingStart
-                    && i.ScheduledAtUtc < end
-                    && i.EndsAtUtc > start,
-                cancellationToken);
+            .Where(i => (i.InterviewerId == booking.InterviewerId || i.CandidateId == booking.CandidateId)
+                && i.ScheduledAtUtc > earliestOverlappingStart
+                && i.ScheduledAtUtc < end
+                && i.EndsAtUtc > start)
+            .Select(i => i.InterviewerId == booking.InterviewerId)
+            .Distinct()
+            .ToListAsync(cancellationToken);
+
+        return clashes.Contains(true) ? Overlap.Interviewer
+            : clashes.Contains(false) ? Overlap.Candidate
+            : Overlap.None;
+    }
+
+    private enum Overlap
+    {
+        None,
+        Interviewer,
+        Candidate,
     }
 
     private static bool IsValidIdempotencyKey(string key) =>
@@ -265,10 +304,16 @@ public sealed partial class InterviewService(
     private static partial void LogNoHiringManager(ILogger logger, Guid orgId, Guid interviewId);
 
     [LoggerMessage(EventId = 2003, Level = LogLevel.Information,
-        Message = "Booking for interviewer {InterviewerId} lost a race with a concurrent booking on attempt {Attempt}; retrying")]
-    private static partial void LogBookingRetried(ILogger logger, Exception exception, Guid interviewerId, int attempt);
+        Message = "Booking for interviewer {InterviewerId} and candidate {CandidateId} lost a race with a concurrent booking "
+            + "({ExceptionType}) on attempt {Attempt}; retrying")]
+    private static partial void LogBookingRetried(
+        ILogger logger, string exceptionType, Guid interviewerId, Guid candidateId, int attempt);
 
     [LoggerMessage(EventId = 2004, Level = LogLevel.Warning,
-        Message = "Booking for interviewer {InterviewerId} gave up after {Attempts} attempts under concurrent bookings")]
-    private static partial void LogScheduleContended(ILogger logger, Guid interviewerId, int attempts);
+        Message = "Booking for interviewer {InterviewerId} and candidate {CandidateId} gave up after {Attempts} attempts under concurrent bookings")]
+    private static partial void LogScheduleContended(ILogger logger, Guid interviewerId, Guid candidateId, int attempts);
+
+    [LoggerMessage(EventId = 2005, Level = LogLevel.Warning,
+        Message = "Hiring manager {HiringManagerId} in organisation {OrgId} has no phone number; no SMS sent for interview {InterviewId}")]
+    private static partial void LogSmsSkippedNoPhone(ILogger logger, Guid hiringManagerId, Guid orgId, Guid interviewId);
 }

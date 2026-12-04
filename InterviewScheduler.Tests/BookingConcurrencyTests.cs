@@ -43,6 +43,30 @@ public sealed class BookingConcurrencyTests
 
     [Theory]
     [MemberData(nameof(Databases))]
+    public async Task Two_overlapping_bookings_racing_for_one_candidate_with_different_interviewers_only_one_is_saved(
+        TestDatabase database)
+    {
+        var barrier = new OverlapCheckBarrier(participants: 2);
+        using var factory = new ApiFactory { Database = database, Interceptors = [barrier] };
+        var org = await factory.CreateOrgAsync();
+
+        // Different interviewers, so only the candidate's schedule version can stop the second save.
+        var responses = await Task.WhenAll(
+            factory.CreateClientFor(org.OrgId, org.RecruiterId)
+                .BookAsync(org.CandidateId, Request(org.InterviewerId, Tomorrow10Am, 60)),
+            factory.CreateClientFor(org.OrgId, org.RecruiterId)
+                .BookAsync(org.CandidateId, Request(org.HiringManagerIds[0], Tomorrow10Am.AddMinutes(30), 60)));
+
+        Assert.Equal([HttpStatusCode.Created, HttpStatusCode.Conflict], responses.Select(r => r.StatusCode).Order());
+        var conflict = responses.Single(r => r.StatusCode == HttpStatusCode.Conflict);
+        Assert.Contains("candidate", (await conflict.Content.ReadFromJsonAsync<Microsoft.AspNetCore.Mvc.ProblemDetails>())!.Title);
+        Assert.Equal(3, barrier.Arrivals);
+        Assert.Single(factory.Logs.WithEventId(2003));
+        Assert.Equal(1, await factory.InOrgAsync(org.OrgId, db => db.Interviews.CountAsync()));
+    }
+
+    [Theory]
+    [MemberData(nameof(Databases))]
     public async Task Two_bookings_racing_for_free_slots_of_one_interviewer_are_both_saved(TestDatabase database)
     {
         var barrier = new OverlapCheckBarrier(participants: 2);
