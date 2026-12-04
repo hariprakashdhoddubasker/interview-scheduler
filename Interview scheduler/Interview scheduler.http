@@ -8,7 +8,22 @@
 @globexOrg = b0000000-0000-0000-0000-000000000001
 @globexRecruiter = b0000000-0000-0000-0000-000000000011
 
-### Book an interview (Acme)
+### Book an interview (Acme). Send it twice: the second response is replayed, not a new booking.
+POST {{host}}/api/candidates/{{acmeCandidate}}/interviews
+Content-Type: application/json
+X-Org-Id: {{acmeOrg}}
+X-User-Id: {{acmeRecruiter}}
+Idempotency-Key: demo-booking-1
+
+{
+  "interviewerId": "{{acmeInterviewer}}",
+  "scheduledAt": "2027-01-15T09:30:00Z",
+  "durationMinutes": 45,
+  "candidateEmail": "carl@example.com",
+  "candidatePhone": "+447700900123"
+}
+
+### Overlaps the booking above (09:30-10:15): 409
 POST {{host}}/api/candidates/{{acmeCandidate}}/interviews
 Content-Type: application/json
 X-Org-Id: {{acmeOrg}}
@@ -16,7 +31,7 @@ X-User-Id: {{acmeRecruiter}}
 
 {
   "interviewerId": "{{acmeInterviewer}}",
-  "scheduledAt": "2027-01-15T09:30:00Z",
+  "scheduledAt": "2027-01-15T10:00:00Z",
   "candidateEmail": "carl@example.com",
   "candidatePhone": "+447700900123"
 }
@@ -30,3 +45,9 @@ X-User-Id: {{acmeRecruiter}}
 GET {{host}}/api/candidates/{{acmeCandidate}}/interviews
 X-Org-Id: {{globexOrg}}
 X-User-Id: {{globexRecruiter}}
+
+### Liveness (no dependencies checked)
+GET {{host}}/health/live
+
+### Readiness (database must be reachable)
+GET {{host}}/health/ready

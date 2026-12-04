@@ -24,4 +24,14 @@ public sealed class User(Guid id, Guid orgId, string name, UserRole role, string
     public string Email { get; private set; } = email;
 
     public string? Phone { get; private set; } = phone;
+
+    /// <summary>
+    /// Bumped by every booking for this user as interviewer, and checked as a concurrency token when saved.
+    /// Two bookings for the same interviewer therefore cannot both commit on the strength of the same
+    /// overlap check: the second fails and is retried against the first one's result.
+    /// </summary>
+    public int ScheduleVersion { get; private set; }
+
+    /// <summary>Marks the interviewer's schedule as changed by the booking being saved. See <see cref="ScheduleVersion"/>.</summary>
+    public void ReserveSchedule() => ScheduleVersion++;
 }

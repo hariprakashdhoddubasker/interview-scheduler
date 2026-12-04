@@ -9,24 +9,27 @@ namespace InterviewScheduler.Outbox;
 
 /// <summary>
 /// Sends one batch of pending outbox messages. Safe with several instances running: a batch is first
-/// claimed with a conditional UPDATE, so each message is held by one instance at a time. If an instance dies
-/// holding a batch, the lease runs out and another picks it up, so delivery is at-least-once; the
-/// Idempotency-Key header (the message id) lets the notify service drop the repeat.
+/// claimed with a conditional UPDATE, and each message's lease is renewed just before it is sent, so each
+/// message is held by one instance at a time. If an instance dies or overruns a lease, another picks the
+/// message up, so delivery is at-least-once; the Idempotency-Key header (the message id) lets the notify
+/// service drop the repeat. Overrunning a lease is logged as a warning and counted in
+/// <c>outbox.lease.expired</c>.
 /// </summary>
 /// <remarks>
 /// This runs outside any request, across every organisation, so it bypasses the tenant query filter on
 /// purpose and changes rows with ExecuteUpdate rather than SaveChanges.
 /// </remarks>
-public sealed class OutboxDispatcher(
+public sealed partial class OutboxDispatcher(
     SchedulerDbContext db,
     INotificationSender sender,
     TimeProvider clock,
+    OutboxMetrics metrics,
     IOptions<OutboxOptions> options,
     ILogger<OutboxDispatcher> logger)
 {
     private const int MaxErrorLength = 2000;
 
-    /// <returns>The number of messages claimed (sent or failed).</returns>
+    /// <returns>The number of messages claimed (sent, failed or lost to another instance).</returns>
     public async Task<int> DispatchPendingAsync(CancellationToken cancellationToken)
     {
         var settings = options.Value;
@@ -69,6 +72,18 @@ public sealed class OutboxDispatcher(
 
     private async Task DispatchAsync(OutboxMessage message, Guid lockToken, CancellationToken cancellationToken)
     {
+        // The batch lease was taken before the earlier messages in the batch were sent, so give this message a
+        // fresh lease. If it is already gone, another instance has the message: sending it here would duplicate it.
+        var leaseUntil = clock.GetUtcNow().UtcDateTime + options.Value.LeaseDuration;
+        var renewed = await ClaimedBy(message.Id, lockToken).ExecuteUpdateAsync(
+            s => s.SetProperty(m => m.NextAttemptAtUtc, leaseUntil), cancellationToken);
+        if (renewed == 0)
+        {
+            metrics.RecordLeaseExpired(message.Type);
+            LogLeaseLostBeforeSend(logger, message.Id, message.Type);
+            return;
+        }
+
         try
         {
             await SendAsync(message, cancellationToken);
@@ -80,21 +95,25 @@ public sealed class OutboxDispatcher(
         }
         catch (Exception ex)
         {
-            await RecordFailureAsync(message, lockToken, ex);
+            await RecordFailureAsync(message, lockToken, leaseUntil, ex);
             return;
         }
 
         // Not cancellable: once sent, the message must be marked, or it will be sent again.
         var processedAt = clock.GetUtcNow().UtcDateTime;
-        await ClaimedBy(message.Id, lockToken).ExecuteUpdateAsync(
+        var marked = await ClaimedBy(message.Id, lockToken).ExecuteUpdateAsync(
             s => s.SetProperty(m => m.ProcessedAtUtc, processedAt)
                 .SetProperty(m => m.LockToken, (Guid?)null)
                 .SetProperty(m => m.LastError, (string?)null),
             CancellationToken.None);
 
-        logger.LogInformation(
-            "Outbox message {MessageId} ({MessageType}) for organisation {OrgId} delivered",
-            message.Id, message.Type, message.OrgId);
+        if (!CheckLeaseAfterSend(message, marked, leaseUntil, processedAt))
+        {
+            return;
+        }
+
+        metrics.RecordDelivered(message.Type, processedAt - message.CreatedAtUtc);
+        LogDelivered(logger, message.Id, message.Type, message.OrgId);
     }
 
     private Task SendAsync(OutboxMessage message, CancellationToken cancellationToken)
@@ -110,32 +129,55 @@ public sealed class OutboxDispatcher(
         };
     }
 
-    private async Task RecordFailureAsync(OutboxMessage message, Guid lockToken, Exception error)
+    private async Task RecordFailureAsync(OutboxMessage message, Guid lockToken, DateTime leaseUntil, Exception error)
     {
         var settings = options.Value;
+        var failedAt = clock.GetUtcNow().UtcDateTime;
         var attempts = message.AttemptCount + 1;
-        var retryAt = clock.GetUtcNow().UtcDateTime + RetryDelay(attempts, settings);
+        var retryAt = failedAt + RetryDelay(attempts, settings);
         var lastError = Truncate($"{error.GetType().Name}: {error.Message}", MaxErrorLength);
 
-        await ClaimedBy(message.Id, lockToken).ExecuteUpdateAsync(
+        var updated = await ClaimedBy(message.Id, lockToken).ExecuteUpdateAsync(
             s => s.SetProperty(m => m.AttemptCount, attempts)
                 .SetProperty(m => m.NextAttemptAtUtc, retryAt)
                 .SetProperty(m => m.LockToken, (Guid?)null)
                 .SetProperty(m => m.LastError, lastError),
             CancellationToken.None);
 
+        // If another instance took the message over, its attempt is the one that counts.
+        if (!CheckLeaseAfterSend(message, updated, leaseUntil, failedAt))
+        {
+            return;
+        }
+
         if (attempts >= settings.MaxAttempts)
         {
-            logger.LogError(error,
-                "Outbox message {MessageId} ({MessageType}) for organisation {OrgId} dead-lettered after {Attempts} attempts",
-                message.Id, message.Type, message.OrgId, attempts);
+            metrics.RecordDeadLettered(message.Type);
+            LogDeadLettered(logger, error, message.Id, message.Type, message.OrgId, attempts);
         }
         else
         {
-            logger.LogWarning(error,
-                "Outbox message {MessageId} ({MessageType}) failed on attempt {Attempts}; retrying at {RetryAtUtc:O}",
-                message.Id, message.Type, attempts, retryAt);
+            LogSendFailed(logger, error, message.Id, message.Type, attempts, retryAt);
         }
+    }
+
+    /// <returns>False if another instance took the message over while it was being sent.</returns>
+    private bool CheckLeaseAfterSend(OutboxMessage message, int rowsUpdated, DateTime leaseUntil, DateTime finishedAt)
+    {
+        if (rowsUpdated == 0)
+        {
+            metrics.RecordLeaseExpired(message.Type);
+            LogLeaseLostDuringSend(logger, message.Id, message.Type, finishedAt - leaseUntil);
+            return false;
+        }
+
+        if (finishedAt > leaseUntil)
+        {
+            metrics.RecordLeaseExpired(message.Type);
+            LogLeaseExpiredDuringSend(logger, message.Id, message.Type, finishedAt - leaseUntil);
+        }
+
+        return true;
     }
 
     private IQueryable<OutboxMessage> ClaimedBy(Guid messageId, Guid lockToken) =>
@@ -156,4 +198,33 @@ public sealed class OutboxDispatcher(
 
     private static string Truncate(string value, int maxLength) =>
         value.Length <= maxLength ? value : value[..maxLength];
+
+    [LoggerMessage(EventId = 1001, Level = LogLevel.Information,
+        Message = "Outbox message {MessageId} ({MessageType}) for organisation {OrgId} delivered")]
+    private static partial void LogDelivered(ILogger logger, Guid messageId, string messageType, Guid orgId);
+
+    [LoggerMessage(EventId = 1002, Level = LogLevel.Warning,
+        Message = "Outbox message {MessageId} ({MessageType}) failed on attempt {Attempts}; retrying at {RetryAtUtc:O}")]
+    private static partial void LogSendFailed(
+        ILogger logger, Exception exception, Guid messageId, string messageType, int attempts, DateTime retryAtUtc);
+
+    [LoggerMessage(EventId = 1003, Level = LogLevel.Error,
+        Message = "Outbox message {MessageId} ({MessageType}) for organisation {OrgId} dead-lettered after {Attempts} attempts")]
+    private static partial void LogDeadLettered(
+        ILogger logger, Exception exception, Guid messageId, string messageType, Guid orgId, int attempts);
+
+    [LoggerMessage(EventId = 1004, Level = LogLevel.Warning,
+        Message = "Outbox message {MessageId} ({MessageType}) was taken over by another instance before it was sent; skipped. "
+            + "The batch took longer than Outbox:LeaseDuration")]
+    private static partial void LogLeaseLostBeforeSend(ILogger logger, Guid messageId, string messageType);
+
+    [LoggerMessage(EventId = 1005, Level = LogLevel.Warning,
+        Message = "Lease on outbox message {MessageId} ({MessageType}) expired mid-send, {Overrun} past its end, and another "
+            + "instance took the message over: it may be delivered twice. Raise Outbox:LeaseDuration above the longest send")]
+    private static partial void LogLeaseLostDuringSend(ILogger logger, Guid messageId, string messageType, TimeSpan overrun);
+
+    [LoggerMessage(EventId = 1006, Level = LogLevel.Warning,
+        Message = "Lease on outbox message {MessageId} ({MessageType}) expired mid-send, {Overrun} past its end. No other "
+            + "instance had taken it over, but one could have. Raise Outbox:LeaseDuration above the longest send")]
+    private static partial void LogLeaseExpiredDuringSend(ILogger logger, Guid messageId, string messageType, TimeSpan overrun);
 }

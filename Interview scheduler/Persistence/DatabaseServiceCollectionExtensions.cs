@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Options;
 
 namespace InterviewScheduler.Persistence;
@@ -21,6 +22,9 @@ public static class DatabaseServiceCollectionExtensions
                 DatabaseProvider.Sqlite => db.UseSqlite(options.ConnectionString),
                 _ => throw new InvalidOperationException($"Unsupported database provider '{options.Provider}'."),
             };
+
+            // Any EF Core interceptors registered in DI (none by default; the tests use one).
+            db.AddInterceptors(sp.GetServices<IInterceptor>());
         });
 
         return services;

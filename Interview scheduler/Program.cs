@@ -1,6 +1,9 @@
 using InterviewScheduler.Auth;
+using InterviewScheduler.Health;
+using InterviewScheduler.Idempotency;
 using InterviewScheduler.Interviews;
 using InterviewScheduler.Notifications;
+using InterviewScheduler.Observability;
 using InterviewScheduler.Outbox;
 using InterviewScheduler.Persistence;
 
@@ -11,12 +14,14 @@ builder.Services.AddTenantAuthentication(builder.Configuration, builder.Environm
 builder.Services.AddSchedulerDatabase(builder.Configuration);
 builder.Services.AddNotifications(builder.Configuration);
 builder.Services.AddOutbox(builder.Configuration);
+builder.Services.AddIdempotency(builder.Configuration);
 builder.Services.AddScoped<InterviewService>();
 
 builder.Services.AddControllers();
 builder.Services.AddProblemDetails();
 builder.Services.AddOpenApi();
-builder.Services.AddHealthChecks();
+builder.Services.AddSchedulerHealthChecks();
+builder.Services.AddSchedulerTelemetry(builder.Configuration);
 
 var app = builder.Build();
 
@@ -35,7 +40,7 @@ app.UseAuthentication();
 app.UseAuthorization();
 
 app.MapControllers();
-app.MapHealthChecks("/health").AllowAnonymous();
+app.MapSchedulerHealthChecks();
 
 await app.RunAsync();
 

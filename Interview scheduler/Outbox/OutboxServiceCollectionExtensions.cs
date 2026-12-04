@@ -6,11 +6,16 @@ public static class OutboxServiceCollectionExtensions
     {
         var section = configuration.GetSection(OutboxOptions.SectionName);
         services.AddOptions<OutboxOptions>().Bind(section).ValidateDataAnnotations().ValidateOnStart();
+        services.AddSingleton<OutboxMetrics>();
         services.AddScoped<OutboxDispatcher>();
+        services.AddScoped<OutboxCleaner>();
+        services.AddScoped<OutboxBacklogSampler>();
 
         if (section.GetValue(nameof(OutboxOptions.Enabled), defaultValue: true))
         {
             services.AddHostedService<OutboxProcessor>();
+            services.AddHostedService<OutboxCleanupService>();
+            services.AddHostedService<OutboxBacklogSamplerService>();
         }
 
         return services;

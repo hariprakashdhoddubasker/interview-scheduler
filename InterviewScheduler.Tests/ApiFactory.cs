@@ -8,34 +8,68 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Time.Testing;
 
 namespace InterviewScheduler.Tests;
 
 /// <summary>
-/// Hosts the real app on a throwaway SQLite file, with the development header sign-in, a fixed clock,
+/// Hosts the real app on a throwaway database (a SQLite file, or a SQL Server database created by the real
+/// migrations), with the development header sign-in, a fixed clock,
 /// a recording notification sender and the background outbox processor turned off (tests drive it).
 /// </summary>
 public sealed class ApiFactory : WebApplicationFactory<Program>
 {
+
     public static readonly DateTimeOffset Now = new(2026, 12, 4, 12, 0, 0, TimeSpan.Zero);
 
     private readonly string _databasePath = Path.Combine(Path.GetTempPath(), $"interview-scheduler-tests-{Guid.NewGuid():N}.db");
+    private readonly string _sqlServerDatabase = $"InterviewSchedulerTests_{Guid.NewGuid():N}";
+    private int _cleanedUp;
+
+    public TestDatabase Database { get; init; } = TestDatabase.Sqlite;
+
+    /// <summary>EF Core interceptors added to the app's DbContext.</summary>
+    public IReadOnlyList<IInterceptor> Interceptors { get; init; } = [];
 
     public FakeTimeProvider Clock { get; } = new(Now);
 
     public RecordingNotificationSender Notifications { get; } = new();
 
+    public TestLogSink Logs { get; } = new();
+
+    /// <summary>Extra host configuration, applied after the defaults so it can override them.</summary>
+    public Action<IWebHostBuilder>? Configure { get; init; }
+
+    public string DatabasePath => _databasePath;
+
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
         builder.UseEnvironment("Development");
         builder.UseSetting("Authentication:UseDevelopmentHeaders", "true");
-        builder.UseSetting("Database:Provider", "Sqlite");
-        builder.UseSetting("Database:ConnectionString", $"Data Source={_databasePath};Pooling=False");
+        if (Database == TestDatabase.SqlServer)
+        {
+            builder.UseSetting("Database:Provider", "SqlServer");
+            builder.UseSetting("Database:ConnectionString", TestDatabases.SqlServerConnectionString(_sqlServerDatabase));
+        }
+        else
+        {
+            builder.UseSetting("Database:Provider", "Sqlite");
+            builder.UseSetting("Database:ConnectionString", $"Data Source={_databasePath};Pooling=False");
+        }
+
         builder.UseSetting("Database:InitialiseOnStartup", "true");
         builder.UseSetting("Database:SeedDemoData", "false");
         builder.UseSetting("Outbox:Enabled", "false");
         builder.UseSetting("Outbox:MaxAttempts", "3");
+        builder.UseSetting("Idempotency:CleanupEnabled", "false");
+
+        builder.ConfigureLogging(logging => logging.AddProvider(Logs));
+
+        // Last, so a test can override any of the settings above.
+        Configure?.Invoke(builder);
 
         builder.ConfigureServices(services =>
         {
@@ -43,6 +77,10 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
             services.AddSingleton<TimeProvider>(Clock);
             services.RemoveAll<INotificationSender>();
             services.AddSingleton<INotificationSender>(Notifications);
+            foreach (var interceptor in Interceptors)
+            {
+                services.AddSingleton(interceptor);
+            }
         });
     }
 
@@ -91,13 +129,42 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
         return await action(scope.ServiceProvider.GetRequiredService<SchedulerDbContext>());
     }
 
+    /// <summary>Writes an outbox message directly, in any state, for cleanup and metrics tests.</summary>
+    public async Task<Guid> AddOutboxMessageAsync(
+        Guid orgId, DateTime createdAtUtc, DateTime? processedAtUtc = null, int attemptCount = 0)
+    {
+        var message = OutboxMessage.Create(orgId, InterviewScheduler.Outbox.OutboxMessageTypes.Email, "{}", createdAtUtc);
+        await InOrgAsync(orgId, async db =>
+        {
+            db.OutboxMessages.Add(message);
+            await db.SaveChangesAsync();
+            return await db.OutboxMessages.Where(m => m.Id == message.Id).ExecuteUpdateAsync(s => s
+                .SetProperty(m => m.ProcessedAtUtc, processedAtUtc)
+                .SetProperty(m => m.AttemptCount, attemptCount));
+        });
+        return message.Id;
+    }
+
     protected override void Dispose(bool disposing)
     {
+        // The base class re-enters this method from DisposeAsync after the app has been disposed,
+        // so clean up with a context of our own, and only once.
         base.Dispose(disposing);
-        if (disposing)
+        if (!disposing || Interlocked.Exchange(ref _cleanedUp, 1) == 1)
         {
-            File.Delete(_databasePath);
+            return;
         }
+
+        if (Database == TestDatabase.SqlServer)
+        {
+            var options = new DbContextOptionsBuilder<SchedulerDbContext>()
+                .UseSqlServer(TestDatabases.SqlServerConnectionString(_sqlServerDatabase))
+                .Options;
+            using var db = new SchedulerDbContext(options, new NoTenantAccessor());
+            db.Database.EnsureDeleted();
+        }
+
+        File.Delete(_databasePath);
     }
 }
 

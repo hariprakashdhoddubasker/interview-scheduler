@@ -48,19 +48,73 @@ namespace InterviewScheduler.Persistence.Migrations
                     b.ToTable("Candidates");
                 });
 
-            modelBuilder.Entity("InterviewScheduler.Domain.Interview", b =>
+            modelBuilder.Entity("InterviewScheduler.Domain.IdempotencyRecord", b =>
                 {
-                    b.Property<Guid>("Id")
+                    b.Property<Guid>("OrgId")
                         .HasColumnType("uniqueidentifier");
 
-                    b.Property<Guid>("CandidateId")
-                        .HasColumnType("uniqueidentifier");
+                    b.Property<string>("Key")
+                        .HasMaxLength(255)
+                        .HasColumnType("nvarchar(255)")
+                        .UseCollation("Latin1_General_100_BIN2");
 
                     b.Property<DateTime>("CreatedAtUtc")
                         .HasColumnType("datetime2");
 
                     b.Property<Guid>("CreatedByUserId")
                         .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("InterviewId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("RequestHash")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("nchar(64)")
+                        .IsFixedLength();
+
+                    b.Property<string>("ResponseJson")
+                        .IsRequired()
+                        .HasColumnType("nvarchar(max)");
+
+                    b.HasKey("OrgId", "Key");
+
+                    b.HasIndex("CreatedAtUtc");
+
+                    b.HasIndex("OrgId", "InterviewId");
+
+                    b.ToTable("IdempotencyRecords");
+                });
+
+            modelBuilder.Entity("InterviewScheduler.Domain.Interview", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("CandidateEmail")
+                        .IsRequired()
+                        .HasMaxLength(320)
+                        .HasColumnType("nvarchar(320)");
+
+                    b.Property<Guid>("CandidateId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("CandidatePhone")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("nvarchar(32)");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<Guid>("CreatedByUserId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<int>("DurationMinutes")
+                        .HasColumnType("int");
+
+                    b.Property<DateTime>("EndsAtUtc")
+                        .HasColumnType("datetime2");
 
                     b.Property<Guid>("InterviewerId")
                         .HasColumnType("uniqueidentifier");
@@ -172,6 +226,10 @@ namespace InterviewScheduler.Persistence.Migrations
                         .HasMaxLength(32)
                         .HasColumnType("nvarchar(32)");
 
+                    b.Property<int>("ScheduleVersion")
+                        .IsConcurrencyToken()
+                        .HasColumnType("int");
+
                     b.HasKey("Id");
 
                     b.HasIndex("OrgId", "Role");
@@ -184,6 +242,22 @@ namespace InterviewScheduler.Persistence.Migrations
                     b.HasOne("InterviewScheduler.Domain.Organisation", null)
                         .WithMany()
                         .HasForeignKey("OrgId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("InterviewScheduler.Domain.IdempotencyRecord", b =>
+                {
+                    b.HasOne("InterviewScheduler.Domain.Organisation", null)
+                        .WithMany()
+                        .HasForeignKey("OrgId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("InterviewScheduler.Domain.Interview", null)
+                        .WithMany()
+                        .HasForeignKey("OrgId", "InterviewId")
+                        .HasPrincipalKey("OrgId", "Id")
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
                 });

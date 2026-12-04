@@ -20,7 +20,7 @@ internal static class InterviewBookedNotifications
             Body: $"""
                 Hello {hiringManager.Name},
 
-                {bookedBy.Name} booked an interview with {candidate.Name} on {when}.
+                {bookedBy.Name} booked a {interview.DurationMinutes}-minute interview with {candidate.Name} on {when}.
                 Interviewer: {interviewer.Name}
                 Reference: {interview.Id}
                 """);
@@ -30,7 +30,7 @@ internal static class InterviewBookedNotifications
         {
             var sms = new SmsNotification(
                 To: hiringManager.Phone,
-                Message: $"Interview booked: {candidate.Name} with {interviewer.Name}, {when}.");
+                Message: $"Interview booked: {candidate.Name} with {interviewer.Name}, {when}, {interview.DurationMinutes} min.");
             yield return OutboxMessage.Create(interview.OrgId, OutboxMessageTypes.Sms, Serialize(sms), nowUtc);
         }
     }

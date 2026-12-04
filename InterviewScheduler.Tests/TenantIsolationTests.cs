@@ -71,7 +71,7 @@ public sealed class TenantIsolationTests(ApiFactory factory) : IClassFixture<Api
             factory.InOrgAsync(acme.OrgId, db =>
             {
                 db.Interviews.Add(new Interview(Guid.NewGuid(), acme.OrgId, globex.CandidateId, acme.InterviewerId,
-                    now.AddDays(1), acme.RecruiterId, now));
+                    now.AddDays(1), 60, "carl@example.com", "+447700900123", acme.RecruiterId, now));
                 return db.SaveChangesAsync();
             }));
     }

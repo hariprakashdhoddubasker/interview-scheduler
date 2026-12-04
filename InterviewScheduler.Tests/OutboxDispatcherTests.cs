@@ -1,9 +1,12 @@
+using System.Diagnostics.Metrics;
 using System.Net.Http.Json;
 using InterviewScheduler.Domain;
 using InterviewScheduler.Interviews;
 using InterviewScheduler.Outbox;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Diagnostics.Metrics.Testing;
+using Microsoft.Extensions.Logging;
 
 namespace InterviewScheduler.Tests;
 
@@ -39,6 +42,9 @@ public sealed class OutboxDispatcherTests : IAsyncLifetime
     [Fact]
     public async Task Sends_the_hiring_manager_email_and_sms_once_with_the_message_id_as_idempotency_key()
     {
+        using var deliveryLag = Collect<double>("outbox.message.delivery_lag");
+        _factory.Clock.Advance(TimeSpan.FromSeconds(5));
+
         Assert.Equal(2, await DispatchAsync());
         Assert.Equal(0, await DispatchAsync());
 
@@ -52,6 +58,9 @@ public sealed class OutboxDispatcherTests : IAsyncLifetime
         var messages = await OutboxAsync();
         Assert.All(messages, m => Assert.NotNull(m.ProcessedAtUtc));
         Assert.Equivalent(messages.Select(m => m.Id.ToString()), new[] { emailKey, smsKey });
+
+        Assert.Equal([5d, 5d], deliveryLag.GetMeasurementSnapshot().Select(m => m.Value));
+        Assert.DoesNotContain(_factory.Logs.Entries, e => e.Level >= LogLevel.Warning && e.Category.EndsWith("OutboxDispatcher"));
     }
 
     [Fact]
@@ -81,6 +90,7 @@ public sealed class OutboxDispatcherTests : IAsyncLifetime
     [Fact]
     public async Task Message_is_dead_lettered_after_max_attempts()
     {
+        using var deadLettered = Collect<long>("outbox.message.dead_lettered");
         _factory.Notifications.FailWith = new HttpRequestException("down");
 
         for (var attempt = 0; attempt < 3; attempt++) // Outbox:MaxAttempts is 3 in ApiFactory
@@ -92,6 +102,64 @@ public sealed class OutboxDispatcherTests : IAsyncLifetime
         _factory.Notifications.FailWith = null;
         Assert.Equal(0, await DispatchAsync());
         Assert.All(await OutboxAsync(), m => Assert.Equal(3, m.AttemptCount));
+
+        var counted = deadLettered.GetMeasurementSnapshot();
+        Assert.Equal(2, counted.Sum(m => m.Value));
+        Assert.Equivalent(
+            new[] { OutboxMessageTypes.Email, OutboxMessageTypes.Sms },
+            counted.Select(m => m.Tags["outbox.message.type"]));
+        Assert.Equal(2, _factory.Logs.WithEventId(1003).Count);
+    }
+
+    [Fact]
+    public async Task Lease_expiring_mid_send_is_logged_as_a_warning_and_the_message_is_still_marked_delivered()
+    {
+        using var leaseExpired = Collect<long>("outbox.lease.expired");
+        _factory.Notifications.OnSend = () =>
+        {
+            _factory.Clock.Advance(TimeSpan.FromMinutes(3)); // a send slower than the 2 minute lease
+            return Task.CompletedTask;
+        };
+
+        Assert.Equal(2, await DispatchAsync());
+
+        Assert.All(await OutboxAsync(), m => Assert.NotNull(m.ProcessedAtUtc));
+        var warnings = _factory.Logs.WithEventId(1006);
+        Assert.Equal(2, warnings.Count);
+        Assert.All(warnings, w =>
+        {
+            Assert.Equal(LogLevel.Warning, w.Level);
+            Assert.Contains("expired mid-send", w.Message);
+        });
+        Assert.Equal(2, leaseExpired.GetMeasurementSnapshot().Sum(m => m.Value));
+    }
+
+    [Fact]
+    public async Task Message_taken_over_by_another_instance_mid_send_is_left_to_that_instance()
+    {
+        using var leaseExpired = Collect<long>("outbox.lease.expired");
+        var otherInstance = Guid.NewGuid();
+        _factory.Notifications.OnSend = async () =>
+        {
+            // While the first message is being sent, its lease runs out and another instance reclaims the
+            // whole batch, including the second message, which has not been sent yet.
+            _factory.Clock.Advance(TimeSpan.FromMinutes(3));
+            await using var scope = _factory.Services.CreateAsyncScope();
+            var db = scope.ServiceProvider.GetRequiredService<InterviewScheduler.Persistence.SchedulerDbContext>();
+            await db.OutboxMessages.IgnoreQueryFilters().ExecuteUpdateAsync(s => s.SetProperty(m => m.LockToken, otherInstance));
+        };
+
+        Assert.Equal(2, await DispatchAsync());
+
+        Assert.Equal(1, _factory.Notifications.SendCount); // the second message was not sent a second time
+        Assert.All(await OutboxAsync(), m =>
+        {
+            Assert.Null(m.ProcessedAtUtc); // ownership stays with the other instance
+            Assert.Equal(otherInstance, m.LockToken);
+        });
+        Assert.Contains("may be delivered twice", Assert.Single(_factory.Logs.WithEventId(1005)).Message);
+        Assert.Single(_factory.Logs.WithEventId(1004));
+        Assert.Equal(2, leaseExpired.GetMeasurementSnapshot().Sum(m => m.Value));
     }
 
     [Fact]
@@ -111,6 +179,14 @@ public sealed class OutboxDispatcherTests : IAsyncLifetime
 
         _factory.Clock.Advance(TimeSpan.FromMinutes(3)); // the other instance died
         Assert.Equal(2, await DispatchAsync());
+    }
+
+    private MetricCollector<T> Collect<T>(string instrument)
+        where T : struct
+    {
+        _factory.Services.GetRequiredService<OutboxMetrics>();
+        return new MetricCollector<T>(
+            _factory.Services.GetRequiredService<IMeterFactory>(), OutboxMetrics.MeterName, instrument, _factory.Clock);
     }
 
     private async Task<int> DispatchAsync()

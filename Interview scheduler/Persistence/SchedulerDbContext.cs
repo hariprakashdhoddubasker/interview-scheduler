@@ -27,6 +27,8 @@ public sealed class SchedulerDbContext(
 
     public DbSet<OutboxMessage> OutboxMessages => Set<OutboxMessage>();
 
+    public DbSet<IdempotencyRecord> IdempotencyRecords => Set<IdempotencyRecord>();
+
     // Read by the query filters each time a query runs, not when the model is built.
     private Guid CurrentOrgId => tenantAccessor.Current?.OrgId ?? Guid.Empty;
 
@@ -67,6 +69,7 @@ public sealed class SchedulerDbContext(
             user.Property(u => u.Role).HasConversion<string>().HasMaxLength(32);
             user.Property(u => u.Email).HasMaxLength(320).IsRequired();
             user.Property(u => u.Phone).HasMaxLength(32);
+            user.Property(u => u.ScheduleVersion).IsConcurrencyToken();
             user.HasIndex(u => new { u.OrgId, u.Role });
         });
 
@@ -86,6 +89,9 @@ public sealed class SchedulerDbContext(
             ConfigureTenantOwned(interview);
             interview.HasKey(i => i.Id);
             interview.Property(i => i.Id).ValueGeneratedNever();
+            interview.HasAlternateKey(i => new { i.OrgId, i.Id });
+            interview.Property(i => i.CandidateEmail).HasMaxLength(320).IsRequired();
+            interview.Property(i => i.CandidatePhone).HasMaxLength(32).IsRequired();
 
             // Composite (OrgId, Id) keys: a reference can only point inside the same organisation.
             interview.HasOne<Candidate>().WithMany()
@@ -103,7 +109,8 @@ public sealed class SchedulerDbContext(
 
             interview.HasIndex(i => new { i.OrgId, i.CandidateId, i.ScheduledAtUtc });
 
-            // An interviewer cannot be booked twice for the same start time.
+            // Serves the overlap query, which ranges over ScheduledAtUtc for one interviewer. Unique as a last line of
+            // defence: two interviews with the same start always overlap, which InterviewService already refuses.
             interview.HasIndex(i => new { i.OrgId, i.InterviewerId, i.ScheduledAtUtc }).IsUnique();
         });
 
@@ -117,6 +124,27 @@ public sealed class SchedulerDbContext(
             outbox.Property(m => m.LastError).HasMaxLength(2000);
             outbox.HasIndex(m => new { m.ProcessedAtUtc, m.NextAttemptAtUtc });
             outbox.HasIndex(m => m.LockToken);
+        });
+
+        modelBuilder.Entity<IdempotencyRecord>(record =>
+        {
+            ConfigureTenantOwned(record);
+
+            // The key is unique per organisation: the database, not a lookup, stops two requests with the same key.
+            record.HasKey(r => new { r.OrgId, r.Key });
+            var key = record.Property(r => r.Key).HasMaxLength(IdempotencyRecord.MaxKeyLength);
+            if (Database.IsSqlServer())
+            {
+                key.UseCollation("Latin1_General_100_BIN2"); // keys are case-sensitive; SQL Server defaults are not
+            }
+
+            record.Property(r => r.RequestHash).HasMaxLength(64).IsFixedLength().IsRequired();
+            record.Property(r => r.ResponseJson).IsRequired();
+            record.HasOne<Interview>().WithMany()
+                .HasForeignKey(r => new { r.OrgId, r.InterviewId })
+                .HasPrincipalKey(i => new { i.OrgId, i.Id })
+                .OnDelete(DeleteBehavior.Restrict);
+            record.HasIndex(r => r.CreatedAtUtc);
         });
     }
 
