@@ -57,11 +57,13 @@ services:
       target: migrator
     environment:
       Database__ConnectionString: *connection
+      DOTNET_BUNDLE_EXTRACT_BASE_DIR: /tmp # the bundle extracts itself on start; the rest of the filesystem is read-only
     depends_on:
       sqlserver:
         condition: service_healthy
     restart: "no"
     read_only: true
+    tmpfs: [/tmp]
     security_opt: [no-new-privileges:true]
     cap_drop: [ALL]
 

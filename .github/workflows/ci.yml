@@ -54,6 +54,26 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      # Runs the migrator exactly as compose deploys it (read-only, no capabilities, tmpfs /tmp) against a real
+      # SQL Server, before any image is pushed, then checks every migration in the repository was applied.
+      - name: Migrate with docker compose
+        env:
+          MSSQL_SA_PASSWORD: Ci-only-Passw0rd!
+        run: docker compose up --build --exit-code-from migrate migrate
+      - name: Check the migrations were applied
+        env:
+          MSSQL_SA_PASSWORD: Ci-only-Passw0rd!
+        run: |
+          docker compose up --detach --wait sqlserver
+          expected=$(ls "Interview scheduler/Persistence/Migrations"/*.cs | grep -v -e '\.Designer\.cs$' -e 'ModelSnapshot\.cs$' | wc -l)
+          applied=$(docker compose exec -T sqlserver /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "$MSSQL_SA_PASSWORD" -C -d InterviewScheduler -h -1 -b -Q "SET NOCOUNT ON; SELECT COUNT(*) FROM __EFMigrationsHistory" | tr -d '[:space:]')
+          echo "migrations in repository: $expected, applied: $applied"
+          test "$applied" = "$expected"
+      - name: Stop docker compose
+        if: always()
+        env:
+          MSSQL_SA_PASSWORD: Ci-only-Passw0rd!
+        run: docker compose down --volumes
       - name: App image (api and worker)
         uses: docker/build-push-action@v7
         with:

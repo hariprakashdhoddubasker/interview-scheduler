@@ -50,5 +50,8 @@ FROM mcr.microsoft.com/dotnet/runtime-deps:${DOTNET_VERSION}-noble-chiseled-extr
 WORKDIR /migrator
 COPY --from=bundle /bundle/efbundle ./
 USER $APP_UID
+# The bundle is a single-file app: it extracts itself on start, by default under the user's home directory, which
+# is not writable here. /tmp is; with a read-only root filesystem, mount a writable volume there (tmpfs, emptyDir).
+ENV DOTNET_BUNDLE_EXTRACT_BASE_DIR=/tmp
 # The connection string comes from Database__ConnectionString, the same setting the app uses (or pass --connection).
 ENTRYPOINT ["./efbundle"]
