@@ -28,7 +28,7 @@ jobs:
       INTERVIEW_SCHEDULER_TEST_SQLSERVER: Server=localhost,1433;User Id=sa;Password=Ci-only-Passw0rd!;TrustServerCertificate=true
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 10.0.x
       - run: dotnet restore "Interview scheduler.slnx"
