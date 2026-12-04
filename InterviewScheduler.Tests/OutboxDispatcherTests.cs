@@ -48,8 +48,9 @@ public sealed class OutboxDispatcherTests : IAsyncLifetime
         Assert.Equal(2, await DispatchAsync());
         Assert.Equal(0, await DispatchAsync());
 
-        var (email, emailKey) = Assert.Single(_factory.Notifications.Emails);
-        var (sms, smsKey) = Assert.Single(_factory.Notifications.Sms);
+        var (email, emailContext) = Assert.Single(_factory.Notifications.Emails);
+        var (sms, smsContext) = Assert.Single(_factory.Notifications.Sms);
+        var (emailKey, smsKey) = (emailContext.IdempotencyKey, smsContext.IdempotencyKey);
         Assert.Equal("hana0@example.com", email.To);
         Assert.Contains("Carl Candidate", email.Body);
         Assert.Contains("Ivan Interviewer", email.Body);

@@ -1,5 +1,7 @@
+using System.Diagnostics;
 using System.Text.Json;
 using InterviewScheduler.Domain;
+using InterviewScheduler.Observability;
 using InterviewScheduler.Persistence;
 using InterviewScheduler.Tenancy;
 using Microsoft.EntityFrameworkCore;
@@ -15,6 +17,7 @@ public sealed partial class InterviewService(
     ITenantContextAccessor tenantAccessor,
     TimeProvider clock,
     BookingMetrics metrics,
+    CorrelationContext correlation,
     ILogger<InterviewService> logger)
 {
     /// <summary>Tags the overlap query in SQL logs and traces.</summary>
@@ -74,6 +77,28 @@ public sealed partial class InterviewService(
     {
         var tenant = tenantAccessor.GetRequired();
 
+        // The span the outbox messages record as their parent, so delivery shows up under this booking.
+        using var activity = SchedulerTelemetry.ActivitySource.StartActivity("interview.book");
+        activity?.SetTag(SchedulerTelemetry.Tags.CorrelationId, correlation.Id);
+        activity?.SetTag(SchedulerTelemetry.Tags.OrgId, tenant.OrgId);
+        activity?.SetTag(SchedulerTelemetry.Tags.CandidateId, candidateId);
+        activity?.SetTag(SchedulerTelemetry.Tags.InterviewerId, request.InterviewerId);
+
+        var outcome = await BookWithRetriesAsync(tenant, candidateId, request, idempotencyKey, cancellationToken);
+
+        activity?.SetTag(SchedulerTelemetry.Tags.BookingOutcome, outcome.GetType().Name);
+        if (outcome is BookingResult.Booked booked)
+        {
+            activity?.SetTag(SchedulerTelemetry.Tags.InterviewId, booked.Interview.Id);
+            activity?.SetTag(SchedulerTelemetry.Tags.IdempotentReplay, booked.Replayed);
+        }
+
+        return outcome;
+    }
+
+    private async Task<BookingResult> BookWithRetriesAsync(
+        TenantContext tenant, Guid candidateId, BookInterviewRequest request, string? idempotencyKey, CancellationToken cancellationToken)
+    {
         if (idempotencyKey is not null && !IsValidIdempotencyKey(idempotencyKey))
         {
             return new BookingResult.Invalid(
@@ -98,6 +123,7 @@ public sealed partial class InterviewService(
 
         for (var attempt = 1; ; attempt++)
         {
+            Activity.Current?.SetTag(SchedulerTelemetry.Tags.BookingAttempts, attempt);
             try
             {
                 var result = await BookOnceAsync(tenant, booking, idempotencyKey, requestHash, cancellationToken);
@@ -184,7 +210,7 @@ public sealed partial class InterviewService(
 
         var interview = new Interview(
             Guid.NewGuid(), tenant.OrgId, candidate.Id, interviewer.Id, booking.ScheduledAtUtc, booking.DurationMinutes,
-            booking.CandidateEmail, booking.CandidatePhone, bookedBy.Id, now);
+            booking.CandidateEmail, booking.CandidatePhone, bookedBy.Id, now, correlation.Id);
         db.Interviews.Add(interview);
 
         var hiringManagers = await db.Users.AsNoTracking()
@@ -194,7 +220,8 @@ public sealed partial class InterviewService(
         foreach (var hiringManager in hiringManagers)
         {
             db.OutboxMessages.AddRange(
-                InterviewBookedNotifications.For(hiringManager, interview, candidate, interviewer, bookedBy, now));
+                InterviewBookedNotifications.For(
+                    hiringManager, interview, candidate, interviewer, bookedBy, now, CurrentTraceParent()));
         }
 
         var response = new InterviewResponse(
@@ -291,6 +318,9 @@ public sealed partial class InterviewService(
         Interviewer,
         Candidate,
     }
+
+    private static string? CurrentTraceParent() =>
+        Activity.Current is { IdFormat: ActivityIdFormat.W3C } activity ? activity.Id : null;
 
     private static bool IsValidIdempotencyKey(string key) =>
         key.Length is > 0 and <= IdempotencyRecord.MaxKeyLength && key.All(c => c is >= '!' and <= '~');

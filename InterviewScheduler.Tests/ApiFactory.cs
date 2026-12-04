@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net.Http.Headers;
 using InterviewScheduler.Auth;
 using InterviewScheduler.Domain;
@@ -10,7 +11,10 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using OpenTelemetry.Trace;
 using Microsoft.Extensions.Time.Testing;
 
 namespace InterviewScheduler.Tests;
@@ -30,6 +34,21 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
     private int _cleanedUp;
 
     public TestDatabase Database { get; init; } = TestDatabase.Sqlite;
+
+    /// <summary>
+    /// Every span the app records, via the OpenTelemetry in-memory exporter. Tracing listens process-wide, so this can
+    /// include spans from other tests' apps running in parallel: filter by trace id.
+    /// </summary>
+    public SpanCollection Spans { get; } = new();
+
+    /// <summary>Use the real notify HTTP client (point Notify:BaseUrl at a fake server) instead of the recording sender.</summary>
+    public bool UseRealNotifyClient { get; init; }
+
+    /// <summary>
+    /// SQL Server only. Migrations run as their own step before the app starts, as in deployment. Null applies all;
+    /// a migration name stops there (to test an app started against an older schema).
+    /// </summary>
+    public string? MigrateSqlServerTo { get; init; }
 
     /// <summary>EF Core interceptors added to the app's DbContext.</summary>
     public IReadOnlyList<IInterceptor> Interceptors { get; init; } = [];
@@ -53,14 +72,15 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
         {
             builder.UseSetting("Database:Provider", "SqlServer");
             builder.UseSetting("Database:ConnectionString", TestDatabases.SqlServerConnectionString(_sqlServerDatabase));
+            builder.UseSetting("Database:InitialiseOnStartup", "false"); // migrated beforehand, see CreateHost
         }
         else
         {
             builder.UseSetting("Database:Provider", "Sqlite");
             builder.UseSetting("Database:ConnectionString", $"Data Source={_databasePath};Pooling=False");
+            builder.UseSetting("Database:InitialiseOnStartup", "true");
         }
 
-        builder.UseSetting("Database:InitialiseOnStartup", "true");
         builder.UseSetting("Database:SeedDemoData", "false");
         builder.UseSetting("Outbox:Enabled", "false");
         builder.UseSetting("Outbox:MaxAttempts", "3");
@@ -76,8 +96,13 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
         {
             services.RemoveAll<TimeProvider>();
             services.AddSingleton<TimeProvider>(Clock);
-            services.RemoveAll<INotificationSender>();
-            services.AddSingleton<INotificationSender>(Notifications);
+            if (!UseRealNotifyClient)
+            {
+                services.RemoveAll<INotificationSender>();
+                services.AddSingleton<INotificationSender>(Notifications);
+            }
+
+            services.ConfigureOpenTelemetryTracerProvider(tracing => tracing.AddInMemoryExporter(Spans));
             foreach (var interceptor in Interceptors)
             {
                 services.AddSingleton(interceptor);
@@ -141,6 +166,35 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
         return await action(scope.ServiceProvider.GetRequiredService<SchedulerDbContext>());
     }
 
+    /// <summary>Applies SQL Server migrations, as the deployment's migration step does. Up to the latest by default.</summary>
+    public void MigrateSqlServer(string? targetMigration = null)
+    {
+        using var db = NewSqlServerContext();
+        db.GetService<Microsoft.EntityFrameworkCore.Migrations.IMigrator>().Migrate(targetMigration);
+    }
+
+    /// <summary>Spans of one trace, in the order they finished.</summary>
+    public IReadOnlyList<Activity> SpansOf(ActivityTraceId traceId)
+    {
+        return Spans.Snapshot().Where(s => s.TraceId == traceId).ToList();
+    }
+
+    protected override IHost CreateHost(IHostBuilder builder)
+    {
+        if (Database == TestDatabase.SqlServer)
+        {
+            MigrateSqlServer(MigrateSqlServerTo);
+        }
+
+        return base.CreateHost(builder);
+    }
+
+    private SchedulerDbContext NewSqlServerContext() =>
+        new(new DbContextOptionsBuilder<SchedulerDbContext>()
+                .UseSqlServer(TestDatabases.SqlServerConnectionString(_sqlServerDatabase))
+                .Options,
+            new NoTenantAccessor());
+
     /// <summary>Writes an outbox message directly, in any state, for cleanup and metrics tests.</summary>
     public async Task<Guid> AddOutboxMessageAsync(
         Guid orgId, DateTime createdAtUtc, DateTime? processedAtUtc = null, int attemptCount = 0)
@@ -169,10 +223,7 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
 
         if (Database == TestDatabase.SqlServer)
         {
-            var options = new DbContextOptionsBuilder<SchedulerDbContext>()
-                .UseSqlServer(TestDatabases.SqlServerConnectionString(_sqlServerDatabase))
-                .Options;
-            using var db = new SchedulerDbContext(options, new NoTenantAccessor());
+            using var db = NewSqlServerContext();
             db.Database.EnsureDeleted();
         }
 

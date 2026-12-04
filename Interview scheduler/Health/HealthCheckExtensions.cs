@@ -9,8 +9,8 @@ namespace InterviewScheduler.Health;
 /// <summary>
 /// /health/live: the process is up and serving requests. No dependencies are checked, so a database outage
 /// never gets the instance restarted (restarting would not fix the database).
-/// /health/ready: the instance can do useful work, so the database must be reachable. A failure takes it out of
-/// the load balancer until the database is back.
+/// /health/ready: the instance can do useful work, so the database must be reachable and its schema up to date.
+/// A failure takes it out of the load balancer until the database is back or the migrations have run.
 /// </summary>
 public static class HealthCheckExtensions
 {
@@ -24,7 +24,8 @@ public static class HealthCheckExtensions
     public static IServiceCollection AddSchedulerHealthChecks(this IServiceCollection services)
     {
         services.AddHealthChecks()
-            .AddDbContextCheck<SchedulerDbContext>("database", HealthStatus.Unhealthy, tags: [ReadyTag]);
+            .AddDbContextCheck<SchedulerDbContext>("database", HealthStatus.Unhealthy, tags: [ReadyTag])
+            .AddCheck<DatabaseSchemaHealthCheck>("database-schema", HealthStatus.Unhealthy, tags: [ReadyTag]);
 
         // A hung connection attempt must not hang the probe. Kubernetes' default probe timeout is 1s,
         // so set the probe's timeoutSeconds above this.

@@ -4,13 +4,20 @@ using Microsoft.EntityFrameworkCore.Design;
 
 namespace InterviewScheduler.Persistence;
 
-/// <summary>Used only by "dotnet ef" to build SQL Server migrations; never at runtime.</summary>
+/// <summary>
+/// Used by "dotnet ef" and by the migration bundle; never by the app. The bundle takes its connection string from
+/// the Database__ConnectionString environment variable (the same setting the app uses), so the secret is not on the
+/// command line; "--connection" also works. Without either it points at LocalDB, for generating migrations.
+/// </summary>
 internal sealed class DesignTimeDbContextFactory : IDesignTimeDbContextFactory<SchedulerDbContext>
 {
     public SchedulerDbContext CreateDbContext(string[] args)
     {
+        var connectionString = Environment.GetEnvironmentVariable("Database__ConnectionString") is { Length: > 0 } configured
+            ? configured
+            : @"Server=(localdb)\mssqllocaldb;Database=InterviewScheduler;Trusted_Connection=True";
         var options = new DbContextOptionsBuilder<SchedulerDbContext>()
-            .UseSqlServer(@"Server=(localdb)\mssqllocaldb;Database=InterviewScheduler;Trusted_Connection=True")
+            .UseSqlServer(connectionString)
             .Options;
         return new SchedulerDbContext(options, new NoTenant());
     }

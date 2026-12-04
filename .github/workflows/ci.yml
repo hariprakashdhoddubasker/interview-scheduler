@@ -1,0 +1,98 @@
+# Build and test on every push and pull request; on main, build the images and run the migration bundle as its own
+# deployment step, before the new app version rolls out.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      sqlserver:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: "Y"
+          MSSQL_SA_PASSWORD: Ci-only-Passw0rd!
+        ports: ["1433:1433"]
+        options: >-
+          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P 'Ci-only-Passw0rd!' -C -Q 'SELECT 1' -b"
+          --health-interval 5s --health-timeout 5s --health-retries 30 --health-start-period 20s
+    env:
+      # Runs the SQL Server variants of the concurrency, migration and readiness tests too.
+      INTERVIEW_SCHEDULER_TEST_SQLSERVER: Server=localhost,1433;User Id=sa;Password=Ci-only-Passw0rd!;TrustServerCertificate=true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - run: dotnet restore "Interview scheduler.slnx"
+      - run: dotnet build "Interview scheduler.slnx" --no-restore --configuration Release
+      - run: dotnet test "Interview scheduler.slnx" --no-build --configuration Release
+
+  images:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      PUSH: ${{ github.ref == 'refs/heads/main' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Image name (registry names are lowercase)
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        if: env.PUSH == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: App image (api and worker)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: app
+          push: ${{ env.PUSH == 'true' }}
+          tags: ${{ env.IMAGE }}:${{ github.sha }}
+      - name: Migrator image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: migrator
+          push: ${{ env.PUSH == 'true' }}
+          tags: ${{ env.IMAGE }}-migrator:${{ github.sha }}
+
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    needs: images
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Image name (registry names are lowercase)
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # 1. Migrate, as its own step. The connection is a login allowed to change the schema; the app's own login
+      #    only reads and writes data. Migrations must stay compatible with the version still running (expand
+      #    first, contract in a later release), because the old app keeps serving until the rollout finishes.
+      - name: Apply database migrations
+        env:
+          Database__ConnectionString: ${{ secrets.MIGRATION_CONNECTION_STRING }}
+        run: docker run --rm -e Database__ConnectionString "$IMAGE-migrator:${{ github.sha }}"
+      # 2. Roll out api and worker: the same image, with Outbox__Enabled=false and true. New instances report not
+      #    ready on /health/ready until the schema they expect is in place, so they never take traffic early.
+      - name: Roll out
+        run: echo "Deploy $IMAGE:${{ github.sha }} as api and worker with your orchestrator."

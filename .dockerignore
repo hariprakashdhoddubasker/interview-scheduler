@@ -1,0 +1,15 @@
+**/bin/
+**/obj/
+**/.vs/
+**/*.user
+**/*.db
+**/*.db-shm
+**/*.db-wal
+**/TestResults/
+InterviewScheduler.Tests/
+.git/
+.github/
+.env
+docker-compose*.yml
+Dockerfile
+README.md

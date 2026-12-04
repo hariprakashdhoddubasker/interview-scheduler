@@ -20,8 +20,9 @@ public sealed class DatabaseOptions
     public string ConnectionString { get; init; } = string.Empty;
 
     /// <summary>
-    /// Create or migrate the schema at startup. Fine for development and a single instance;
-    /// with several instances, run migrations from the deployment pipeline instead.
+    /// Creates the SQLite development database from the model at startup. Not allowed with SQL Server: there the
+    /// schema is changed only by the migration bundle, run as its own step before the app is deployed (see README),
+    /// so that several instances never race to migrate and the app never needs rights to change the schema.
     /// </summary>
     public bool InitialiseOnStartup { get; init; }
 

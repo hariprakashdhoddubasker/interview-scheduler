@@ -11,6 +11,7 @@ using InterviewScheduler.RateLimiting;
 var builder = WebApplication.CreateBuilder(args);
 
 builder.Services.AddSingleton(TimeProvider.System);
+builder.Services.AddScoped<CorrelationContext>();
 builder.Services.AddTenantAuthentication(builder.Configuration, builder.Environment);
 builder.Services.AddSchedulerDatabase(builder.Configuration);
 builder.Services.AddNotifications(builder.Configuration);
@@ -30,6 +31,8 @@ var app = builder.Build();
 
 await app.InitialiseDatabaseAsync();
 
+// First, so every log line and span of the request, error responses included, carries the correlation id.
+app.UseCorrelationId();
 app.UseExceptionHandler();
 app.UseStatusCodePages();
 

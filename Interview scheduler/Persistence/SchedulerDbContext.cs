@@ -93,6 +93,7 @@ public sealed class SchedulerDbContext(
             interview.HasAlternateKey(i => new { i.OrgId, i.Id });
             interview.Property(i => i.CandidateEmail).HasMaxLength(320).IsRequired();
             interview.Property(i => i.CandidatePhone).HasMaxLength(32).IsRequired();
+            interview.Property(i => i.CorrelationId).HasMaxLength(Observability.CorrelationId.MaxLength);
 
             // Composite (OrgId, Id) keys: a reference can only point inside the same organisation.
             interview.HasOne<Candidate>().WithMany()
@@ -123,6 +124,9 @@ public sealed class SchedulerDbContext(
             outbox.Property(m => m.Type).HasMaxLength(100).IsRequired();
             outbox.Property(m => m.PayloadJson).IsRequired();
             outbox.Property(m => m.LastError).HasMaxLength(2000);
+            outbox.Property(m => m.CorrelationId).HasMaxLength(Observability.CorrelationId.MaxLength);
+            outbox.Property(m => m.TraceParent).HasMaxLength(55).IsUnicode(false); // 00-{32 hex}-{16 hex}-{2 hex}
+            outbox.HasIndex(m => m.CorrelationId); // "what happened to the notifications of this booking?"
             outbox.HasIndex(m => new { m.ProcessedAtUtc, m.NextAttemptAtUtc });
             outbox.HasIndex(m => m.LockToken);
         });

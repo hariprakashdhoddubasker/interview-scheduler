@@ -42,7 +42,17 @@ public sealed class OutboxMessage : ITenantOwned
 
     public string? LastError { get; private set; }
 
-    public static OutboxMessage Create(Guid orgId, string type, string payloadJson, DateTime nowUtc)
+    /// <summary>Correlation id of the request that wrote the message; sent to the notify service as X-Correlation-Id.</summary>
+    public string? CorrelationId { get; private set; }
+
+    /// <summary>
+    /// W3C traceparent of the span that wrote the message. Delivery continues that trace, so the booking request, each
+    /// delivery attempt and the HTTP call to the notify service show up as one trace.
+    /// </summary>
+    public string? TraceParent { get; private set; }
+
+    public static OutboxMessage Create(
+        Guid orgId, string type, string payloadJson, DateTime nowUtc, string? correlationId = null, string? traceParent = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(type);
         ArgumentException.ThrowIfNullOrWhiteSpace(payloadJson);
@@ -51,6 +61,10 @@ public sealed class OutboxMessage : ITenantOwned
             throw new ArgumentException("Value must be a UTC DateTime.", nameof(nowUtc));
         }
 
-        return new OutboxMessage(Guid.NewGuid(), orgId, type, payloadJson, nowUtc);
+        return new OutboxMessage(Guid.NewGuid(), orgId, type, payloadJson, nowUtc)
+        {
+            CorrelationId = correlationId,
+            TraceParent = traceParent,
+        };
     }
 }

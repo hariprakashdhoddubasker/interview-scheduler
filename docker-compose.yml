@@ -1,0 +1,99 @@
+# Local stack: SQL Server, a one-shot migration step, the api and the outbox worker.
+#
+#   cp .env.example .env     (then set MSSQL_SA_PASSWORD)
+#   docker compose up --build
+#   docker compose --profile observability up --build     (also starts a trace/log/metric viewer on :18888)
+#
+# Order: sqlserver healthy -> migrate runs to completion -> api and worker start. If migrate fails, nothing starts.
+
+name: interview-scheduler
+
+x-app: &app
+  image: interview-scheduler:local
+  build:
+    context: .
+    target: app
+  restart: unless-stopped
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+  read_only: true
+  tmpfs: [/tmp]
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+
+x-app-environment: &app-environment
+  ASPNETCORE_ENVIRONMENT: Production
+  Database__Provider: SqlServer
+  Database__ConnectionString: &connection "Server=sqlserver;Database=InterviewScheduler;User Id=sa;Password=${MSSQL_SA_PASSWORD:?set MSSQL_SA_PASSWORD in .env};Encrypt=true;TrustServerCertificate=true"
+  Database__InitialiseOnStartup: "false"
+  Authentication__JwtBearer__Authority: ${JWT_AUTHORITY:-}
+  Authentication__JwtBearer__Audience: ${JWT_AUDIENCE:-interview-scheduler}
+  Notify__BaseUrl: ${NOTIFY_BASE_URL:-https://notify.internal/}
+  OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+  OTEL_EXPORTER_OTLP_PROTOCOL: grpc
+
+services:
+  sqlserver:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:?set MSSQL_SA_PASSWORD in .env}
+      MSSQL_PID: Developer
+    ports: ["127.0.0.1:1433:1433"]
+    volumes: [sqlserver-data:/var/opt/mssql]
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -C -Q 'SELECT 1' -b -o /dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+
+  # Applies pending migrations, then exits. api and worker wait for it to succeed.
+  migrate:
+    image: interview-scheduler-migrator:local
+    build:
+      context: .
+      target: migrator
+    environment:
+      Database__ConnectionString: *connection
+    depends_on:
+      sqlserver:
+        condition: service_healthy
+    restart: "no"
+    read_only: true
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+
+  # Serves the API. Writes outbox messages but never sends them.
+  api:
+    <<: *app
+    environment:
+      <<: *app-environment
+      OTEL_SERVICE_NAME: interview-scheduler-api
+      Outbox__Enabled: "false"
+      Idempotency__CleanupEnabled: "false"
+    ports: ["127.0.0.1:8080:8080"]
+
+  # Delivers the outbox to notify.internal and runs the clean-up jobs. Same image, not exposed: it still listens on
+  # 8080 inside the network for /health/live and /health/ready, but takes no API traffic. Several can run at once:
+  # messages are claimed with a lease, so each is delivered by one worker at a time.
+  worker:
+    <<: *app
+    environment:
+      <<: *app-environment
+      OTEL_SERVICE_NAME: interview-scheduler-worker
+      Outbox__Enabled: "true"
+      Idempotency__CleanupEnabled: "true"
+
+  # Optional: receives traces, logs and metrics over OTLP and shows them at http://localhost:18888.
+  # Start with OTEL_EXPORTER_OTLP_ENDPOINT=http://dashboard:18889 in .env and --profile observability.
+  dashboard:
+    image: mcr.microsoft.com/dotnet/aspire-dashboard:9.5
+    profiles: [observability]
+    environment:
+      DOTNET_DASHBOARD_UNSECURED_ALLOW_ANONYMOUS: "true"
+    ports: ["127.0.0.1:18888:18888"]
+
+volumes:
+  sqlserver-data:

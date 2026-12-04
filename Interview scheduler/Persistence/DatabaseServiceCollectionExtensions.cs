@@ -11,6 +11,10 @@ public static class DatabaseServiceCollectionExtensions
         services.AddOptions<DatabaseOptions>()
             .Bind(configuration.GetSection(DatabaseOptions.SectionName))
             .ValidateDataAnnotations()
+            .Validate(
+                options => !(options.InitialiseOnStartup && options.Provider == DatabaseProvider.SqlServer),
+                "Database:InitialiseOnStartup is for SQLite development only. SQL Server is migrated by the migration "
+                + "bundle as a separate deployment step; set Database:InitialiseOnStartup to false.")
             .ValidateOnStart();
 
         services.AddDbContext<SchedulerDbContext>((sp, db) =>
@@ -48,15 +52,8 @@ public static class DatabaseServiceCollectionExtensions
 
         if (options.InitialiseOnStartup)
         {
-            // Migrations are written for SQL Server; the SQLite development database is created from the model.
-            if (db.Database.IsSqlite())
-            {
-                await db.Database.EnsureCreatedAsync();
-            }
-            else
-            {
-                await db.Database.MigrateAsync();
-            }
+            // SQLite only (enforced by validation): the migrations are written for SQL Server.
+            await db.Database.EnsureCreatedAsync();
         }
 
         if (options.SeedDemoData)

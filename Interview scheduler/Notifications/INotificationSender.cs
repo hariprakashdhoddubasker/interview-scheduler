@@ -1,10 +1,12 @@
 namespace InterviewScheduler.Notifications;
 
+/// <param name="IdempotencyKey">Stable across retries (the outbox message id), so the notify service can drop a repeat.</param>
+/// <param name="CorrelationId">The booking's correlation id, sent as X-Correlation-Id. Null for messages written before it was recorded.</param>
+public sealed record NotificationContext(string IdempotencyKey, string? CorrelationId);
+
 public interface INotificationSender
 {
-    /// <param name="idempotencyKey">Stable across retries, so the notify service can drop a repeat.</param>
-    Task SendEmailAsync(EmailNotification email, string idempotencyKey, CancellationToken cancellationToken);
+    Task SendEmailAsync(EmailNotification email, NotificationContext context, CancellationToken cancellationToken);
 
-    /// <param name="idempotencyKey">Stable across retries, so the notify service can drop a repeat.</param>
-    Task SendSmsAsync(SmsNotification sms, string idempotencyKey, CancellationToken cancellationToken);
+    Task SendSmsAsync(SmsNotification sms, NotificationContext context, CancellationToken cancellationToken);
 }

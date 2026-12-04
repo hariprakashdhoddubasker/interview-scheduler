@@ -51,6 +51,7 @@ public sealed class MigrationTests
             Assert.Equal(new DateTime(2027, 1, 15, 10, 30, 0, DateTimeKind.Utc), interview.EndsAtUtc);
             Assert.Equal("carl@example.com", interview.CandidateEmail);
             Assert.Equal("+447700900123", interview.CandidatePhone);
+            Assert.Null(interview.CorrelationId); // booked before correlation ids were recorded
             Assert.Equal(0, (await db.Users.IgnoreQueryFilters().AsNoTracking().SingleAsync()).ScheduleVersion);
             Assert.Empty(await db.Database.GetPendingMigrationsAsync());
         }

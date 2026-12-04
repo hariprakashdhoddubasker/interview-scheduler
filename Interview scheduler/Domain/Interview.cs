@@ -18,7 +18,8 @@ public sealed class Interview : ITenantOwned
         string candidateEmail,
         string candidatePhone,
         Guid createdByUserId,
-        DateTime createdAtUtc)
+        DateTime createdAtUtc,
+        string? correlationId)
     {
         EnsureUtc(scheduledAtUtc, nameof(scheduledAtUtc));
         EnsureUtc(createdAtUtc, nameof(createdAtUtc));
@@ -38,6 +39,7 @@ public sealed class Interview : ITenantOwned
         CandidatePhone = candidatePhone;
         CreatedByUserId = createdByUserId;
         CreatedAtUtc = createdAtUtc;
+        CorrelationId = correlationId;
     }
 
     public Guid Id { get; private set; }
@@ -65,6 +67,12 @@ public sealed class Interview : ITenantOwned
     public Guid CreatedByUserId { get; private set; }
 
     public DateTime CreatedAtUtc { get; private set; }
+
+    /// <summary>
+    /// The correlation id of the booking request. The same id is on the interview's outbox messages, in the logs and
+    /// traces, and on the calls to the notify service. Null only for interviews booked before it was recorded.
+    /// </summary>
+    public string? CorrelationId { get; private set; }
 
     private static void EnsureUtc(DateTime value, string paramName)
     {

@@ -45,6 +45,7 @@ public sealed class InterviewsController(InterviewService interviews) : Controll
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status409Conflict)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status422UnprocessableEntity)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status429TooManyRequests)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status503ServiceUnavailable)]
     public async Task<ActionResult<InterviewResponse>> Book(
         Guid candidateId,
         BookInterviewRequest request,
@@ -77,9 +78,7 @@ public sealed class InterviewsController(InterviewService interviews) : Controll
             BookingResult.CandidateUnavailable => Problem(
                 statusCode: StatusCodes.Status409Conflict,
                 title: "The candidate already has an interview that overlaps that time."),
-            BookingResult.ScheduleContended => Problem(
-                statusCode: StatusCodes.Status409Conflict,
-                title: "The schedule changed while booking. Retry the request."),
+            BookingResult.ScheduleContended => ScheduleContended(),
             BookingResult.IdempotencyKeyReused => Problem(
                 statusCode: StatusCodes.Status422UnprocessableEntity,
                 title: "This Idempotency-Key was already used for a different request."),
@@ -89,6 +88,18 @@ public sealed class InterviewsController(InterviewService interviews) : Controll
             _ => throw new UnreachableException($"Unhandled booking result {result.GetType().Name}."),
         };
         return response;
+    }
+
+    /// <summary>
+    /// Not a conflict with the request: the schedules kept changing under concurrent bookings, and the same request is
+    /// likely to succeed shortly. 503 with Retry-After tells clients (and their retry policies) exactly that.
+    /// </summary>
+    private ObjectResult ScheduleContended()
+    {
+        Response.Headers.RetryAfter = "1";
+        return Problem(
+            statusCode: StatusCodes.Status503ServiceUnavailable,
+            title: "The schedule changed while booking. Retry the same request after the time in the Retry-After header.");
     }
 
     private ObjectResult CandidateNotFound() =>

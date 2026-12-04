@@ -5,9 +5,9 @@ namespace InterviewScheduler.Tests;
 
 public sealed class RecordingNotificationSender : INotificationSender
 {
-    public ConcurrentQueue<(EmailNotification Email, string IdempotencyKey)> Emails { get; } = new();
+    public ConcurrentQueue<(EmailNotification Email, NotificationContext Context)> Emails { get; } = new();
 
-    public ConcurrentQueue<(SmsNotification Sms, string IdempotencyKey)> Sms { get; } = new();
+    public ConcurrentQueue<(SmsNotification Sms, NotificationContext Context)> Sms { get; } = new();
 
     /// <summary>When set, every send throws this instead of being recorded.</summary>
     public Exception? FailWith { get; set; }
@@ -17,16 +17,16 @@ public sealed class RecordingNotificationSender : INotificationSender
 
     public int SendCount => Emails.Count + Sms.Count;
 
-    public async Task SendEmailAsync(EmailNotification email, string idempotencyKey, CancellationToken cancellationToken)
+    public async Task SendEmailAsync(EmailNotification email, NotificationContext context, CancellationToken cancellationToken)
     {
         await BeforeCompletingAsync();
-        Emails.Enqueue((email, idempotencyKey));
+        Emails.Enqueue((email, context));
     }
 
-    public async Task SendSmsAsync(SmsNotification sms, string idempotencyKey, CancellationToken cancellationToken)
+    public async Task SendSmsAsync(SmsNotification sms, NotificationContext context, CancellationToken cancellationToken)
     {
         await BeforeCompletingAsync();
-        Sms.Enqueue((sms, idempotencyKey));
+        Sms.Enqueue((sms, context));
     }
 
     private async Task BeforeCompletingAsync()

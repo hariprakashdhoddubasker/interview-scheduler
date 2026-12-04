@@ -1,6 +1,8 @@
+using System.Diagnostics;
 using System.Text.Json;
 using InterviewScheduler.Domain;
 using InterviewScheduler.Notifications;
+using InterviewScheduler.Observability;
 using InterviewScheduler.Persistence;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
@@ -72,6 +74,10 @@ public sealed partial class OutboxDispatcher(
 
     private async Task DispatchAsync(OutboxMessage message, Guid lockToken, CancellationToken cancellationToken)
     {
+        using var activity = StartDeliveryActivity(message);
+        using var scope = logger.BeginScope(
+            "CorrelationId:{CorrelationId} OutboxMessageId:{OutboxMessageId}", message.CorrelationId, message.Id);
+
         // The batch lease was taken before the earlier messages in the batch were sent, so give this message a
         // fresh lease. If it is already gone, another instance has the message: sending it here would duplicate it.
         var leaseUntil = clock.GetUtcNow().UtcDateTime + options.Value.LeaseDuration;
@@ -79,6 +85,7 @@ public sealed partial class OutboxDispatcher(
             s => s.SetProperty(m => m.NextAttemptAtUtc, leaseUntil), cancellationToken);
         if (renewed == 0)
         {
+            activity?.SetTag(SchedulerTelemetry.Tags.OutboxOutcome, "lease_lost_before_send");
             metrics.RecordLeaseExpired(message.Type);
             LogLeaseLostBeforeSend(logger, message.Id, message.Type);
             return;
@@ -95,6 +102,8 @@ public sealed partial class OutboxDispatcher(
         }
         catch (Exception ex)
         {
+            activity?.SetStatus(ActivityStatusCode.Error, ex.GetType().Name);
+            activity?.AddException(ex);
             await RecordFailureAsync(message, lockToken, leaseUntil, ex);
             return;
         }
@@ -112,19 +121,20 @@ public sealed partial class OutboxDispatcher(
             return;
         }
 
+        activity?.SetTag(SchedulerTelemetry.Tags.OutboxOutcome, "delivered");
         metrics.RecordDelivered(message.Type, processedAt - message.CreatedAtUtc);
         LogDelivered(logger, message.Id, message.Type, message.OrgId);
     }
 
     private Task SendAsync(OutboxMessage message, CancellationToken cancellationToken)
     {
-        var idempotencyKey = message.Id.ToString();
+        var context = new NotificationContext(IdempotencyKey: message.Id.ToString(), message.CorrelationId);
         return message.Type switch
         {
             OutboxMessageTypes.Email => sender.SendEmailAsync(
-                Deserialize<EmailNotification>(message), idempotencyKey, cancellationToken),
+                Deserialize<EmailNotification>(message), context, cancellationToken),
             OutboxMessageTypes.Sms => sender.SendSmsAsync(
-                Deserialize<SmsNotification>(message), idempotencyKey, cancellationToken),
+                Deserialize<SmsNotification>(message), context, cancellationToken),
             _ => throw new NotSupportedException($"Unknown outbox message type '{message.Type}'."),
         };
     }
@@ -150,6 +160,7 @@ public sealed partial class OutboxDispatcher(
             return;
         }
 
+        Activity.Current?.SetTag(SchedulerTelemetry.Tags.OutboxOutcome, attempts >= settings.MaxAttempts ? "dead_lettered" : "failed");
         if (attempts >= settings.MaxAttempts)
         {
             metrics.RecordDeadLettered(message.Type);
@@ -166,6 +177,7 @@ public sealed partial class OutboxDispatcher(
     {
         if (rowsUpdated == 0)
         {
+            Activity.Current?.SetTag(SchedulerTelemetry.Tags.OutboxOutcome, "lease_lost_during_send");
             metrics.RecordLeaseExpired(message.Type);
             LogLeaseLostDuringSend(logger, message.Id, message.Type, finishedAt - leaseUntil);
             return false;
@@ -178,6 +190,26 @@ public sealed partial class OutboxDispatcher(
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// One span per delivery attempt, continuing the trace of the booking that wrote the message: its parent is the
+    /// booking's span, so a booking and all of its deliveries (retries included) are one trace. The HTTP call to the
+    /// notify service becomes a child of this span and carries the trace onward in its traceparent header.
+    /// </summary>
+    private static Activity? StartDeliveryActivity(OutboxMessage message)
+    {
+        var name = $"outbox.deliver {message.Type}";
+        var activity = ActivityContext.TryParse(message.TraceParent, traceState: null, isRemote: true, out var parent)
+            ? SchedulerTelemetry.ActivitySource.StartActivity(name, ActivityKind.Consumer, parent)
+            : SchedulerTelemetry.ActivitySource.StartActivity(name, ActivityKind.Consumer);
+
+        activity?.SetTag(SchedulerTelemetry.Tags.CorrelationId, message.CorrelationId);
+        activity?.SetTag(SchedulerTelemetry.Tags.OrgId, message.OrgId);
+        activity?.SetTag(SchedulerTelemetry.Tags.OutboxMessageId, message.Id);
+        activity?.SetTag(SchedulerTelemetry.Tags.OutboxMessageType, message.Type);
+        activity?.SetTag(SchedulerTelemetry.Tags.OutboxAttempt, message.AttemptCount + 1);
+        return activity;
     }
 
     private IQueryable<OutboxMessage> ClaimedBy(Guid messageId, Guid lockToken) =>
