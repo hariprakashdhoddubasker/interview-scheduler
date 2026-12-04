@@ -1,0 +1,42 @@
+# Weekly dependency update pull requests for NuGet packages (and the dotnet-ef tool), the Docker base images
+# (Dockerfile and docker-compose.yml) and the GitHub Actions used by CI.
+version: 2
+updates:
+  - package-ecosystem: nuget
+    directories:
+      - "/"                          # dotnet-tools.json (dotnet-ef)
+      - "/Interview scheduler"
+      - "/InterviewScheduler.Tests"
+    schedule:
+      interval: weekly
+    groups:
+      # Packages released together; one pull request each so they never drift apart.
+      microsoft:
+        patterns: ["Microsoft.*", "dotnet-ef"]
+      opentelemetry:
+        patterns: ["OpenTelemetry*"]
+      test:
+        patterns: ["xunit*", "coverlet*"]
+    ignore:
+      # These follow the target framework (net10.0): a new major needs a new .NET, so it is a deliberate upgrade.
+      - dependency-name: "Microsoft.AspNetCore.*"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "Microsoft.EntityFrameworkCore*"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "dotnet-ef"
+        update-types: ["version-update:semver-major"]
+
+  - package-ecosystem: docker
+    directory: "/"
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: docker-compose
+    directory: "/"
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly

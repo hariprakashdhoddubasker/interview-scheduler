@@ -214,6 +214,15 @@ The pipeline (`.github/workflows/ci.yml`) and compose run it before the app star
 3. Run the migrator against the database, as a login that may change the schema.
 4. Roll out api and worker.
 
+**Turning on the deploy job.** Steps 1 and 2 run on every push. Steps 3 and 4 (the `deploy` job) are off by default: they need a migration secret and a database the GitHub runner can reach. To turn them on:
+1. Make the database reachable from the job. Either open it to GitHub-hosted runners, or run the job on a [self-hosted runner](https://docs.github.com/actions/hosting-your-own-runners) inside your network by changing its `runs-on`.
+2. In the repository, open **Settings → Environments** and create `production` (add required reviewers there if deploys should wait for approval).
+3. In that environment, add the secret `MIGRATION_CONNECTION_STRING`: a SQL Server connection string for a login allowed to change the schema.
+4. Replace the placeholder `Roll out` step with your real deployment.
+5. Under **Settings → Secrets and variables → Actions → Variables**, add the repository variable `DEPLOY_ENABLED` with the value `true`.
+
+The next push to `main` deploys. Set `DEPLOY_ENABLED` to anything else, or delete it, to turn deploys off again.
+
 New instances report not ready until step 3 has succeeded. Migrations must be compatible with the version still running during the rollout: add first, remove in a later release. To build the bundle outside Docker:
 
 ```

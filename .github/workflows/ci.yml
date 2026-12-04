@@ -70,7 +70,8 @@ jobs:
           tags: ${{ env.IMAGE }}-migrator:${{ github.sha }}
 
   deploy:
-    if: github.ref == 'refs/heads/main'
+    # Off until the repository variable DEPLOY_ENABLED is set to true (see README, "Turning on the deploy job").
+    if: github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
     needs: images
     runs-on: ubuntu-latest
     environment: production

@@ -1,0 +1,17 @@
+# Same line endings on every machine and in every container: LF in the repository and in the working tree,
+# whatever core.autocrlf says. Visual Studio, Rider and VS Code all handle LF; Dockerfiles, shell steps and YAML need it.
+* text=auto eol=lf
+
+# Windows-only scripts keep CRLF.
+*.cmd text eol=crlf
+*.bat text eol=crlf
+
+# Never touched.
+*.png binary
+*.jpg binary
+*.gif binary
+*.ico binary
+*.db binary
+*.dll binary
+*.exe binary
+*.snk binary
